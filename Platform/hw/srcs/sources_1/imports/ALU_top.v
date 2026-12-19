@@ -1,4 +1,3 @@
-/* verilator lint_off UNUSEDSIGNAL */
 `include "riscv_defs.v"
 module ALU_top(
     input [3:0] ALU_ctrl,
@@ -7,82 +6,25 @@ module ALU_top(
     input        is_imm_i,
     output reg [31:0] out
 );
+    // Never send the conditional two's complement through the shifter.
+    // Subtraction uses the adder's carry input instead of a second adder.
+    wire sub = ALU_ctrl == `ALU_SUB;
+    wire [31:0] sum = a + (b ^ {32{sub}}) + {31'b0, sub};
+    wire signed [32:0] right_src = {(ALU_ctrl == `ALU_SHIFTR_ARITH) & a[31], a};
+    wire signed [32:0] right = right_src >>> b[4:0];
+    wire [31:0] left = a << b[4:0];
 
-reg [2:0]  Oper;
-reg        invB;
-wire [31:0] ALU_out;
-wire        Overflow;
-wire        Zero;
-reg         Sign;
-
-ALU m_ALU(
-    .InA(a),
-    .InB(b),
-    .Cin(0),
-    .Oper(Oper),
-    .invA(0),
-    .invB(invB),
-    .Sign(1),
-
-    .Out(ALU_out),
-    .Ofl(Overflow),
-    .Zero(Zero)
-);
-
-always @(*) begin
-    Oper=3'b100;
-    invB=0;
-    out = 32'h0;
-    Sign = 0;
-    
-    case (ALU_ctrl)
-        `ALU_ADD: begin
-            Oper = 3'b100; // ADD
-            out = ALU_out;
-        end
-        `ALU_SUB: begin
-            Oper = 3'b100; // ADD
-            invB = 1; // -B
-            out = ALU_out;
-        end
-        `ALU_AND: begin
-            Oper = 3'b101; // AND
-            out = ALU_out;
-        end
-        `ALU_OR: begin
-            Oper = 3'b110; // OR
-            out = ALU_out;
-        end
-        `ALU_XOR: begin
-            Oper = 3'b111; // XOR
-            out = ALU_out;
-        end
-        `ALU_SHIFTL: begin
-            Oper = 3'b001; // SLL
-            out = ALU_out;
-        end
-        `ALU_SHIFTR: begin
-            Oper = 3'b011; // SRL
-            out = ALU_out;
-        end
-        `ALU_SHIFTR_ARITH: begin
-            Oper = 3'b010; // SRA
-            out = ALU_out;
-        end
-        `ALU_LESS_THAN: begin
-            out = {31'b0, a < b};
-        end
-        `ALU_LESS_THAN_SIGNED: begin
-            Oper = 3'b100; // ADD
-            invB=1; // -B
-            out = {31'b0, $signed(a) < $signed(b)}; // Set result to 1 if less than
-        end
-        `ALU_NONE: begin
-            out = 32'b0;
-        end
-        default:;
-    endcase
-end
-
-
+    always @(*) begin
+        case (ALU_ctrl)
+            `ALU_ADD, `ALU_SUB: out = sum;
+            `ALU_AND: out = a & b;
+            `ALU_OR: out = a | b;
+            `ALU_XOR: out = a ^ b;
+            `ALU_SHIFTL: out = left;
+            `ALU_SHIFTR, `ALU_SHIFTR_ARITH: out = right[31:0];
+            `ALU_LESS_THAN: out = {31'b0, a < b};
+            `ALU_LESS_THAN_SIGNED: out = {31'b0, $signed(a) < $signed(b)};
+            default: out = 32'd0;
+        endcase
+    end
 endmodule

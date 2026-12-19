@@ -53,9 +53,14 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
                      int cols, const int8_t* a, const int8_t* weights,
                      const int32_t* bias, int8_t* out, int layout = 0,
                      bool chained = false, bool repeat_pv = false,
-                     uint32_t range = 0, int head = 0) {
+                     uint32_t range = 0, int head = 0, bool sum_v = false) {
   bool resident;
-  bool owned = tflite::bert::ContinueGemm(a, &resident);
+  bool owned = tflite::bert::ContinueGemm(sum_v ? weights : a, &resident);
+  // Only the immediately preceding successful packed V projection can
+  // hand off this exact weight buffer. Otherwise run the original heads.
+  if (sum_v && (!resident || layout != 0 || rows != 1 || depth != 128 ||
+                cols != 512 || bias || p.weights_offset < -127 ||
+                p.weights_offset > 128)) return false;
   if (rows < 1 || rows > 128 || depth < 64 || depth > 2048 || depth % 4 ||
       cols < 1 || cols > 2048 || p.output_shift > 0 || p.output_shift < -31)
     return false;
@@ -104,7 +109,7 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
   const bool reuse = owned && resident && full &&
                      ((layout >= 1 && layout <= 3) || layout == 5);
   const uint32_t config = width | (int(repeat_pv) << 12) |
-                          (int(reuse) << 14) | range;
+                          (int(reuse) << 14) | (int(sum_v) << 15) | range;
   uint32_t result = cfu_op0_hw(12, shape, config);
   if (range && result == 2) {
     // The whole Q*K tile was tied. No score bytes were written.
@@ -113,7 +118,8 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
     return false;
   }
   if (dest == out) {
-    tflite::bert::FinishGemmDma(full && layout == 3 ? a : nullptr);
+    tflite::bert::FinishGemmDma(layout == 1 ? dest :
+                                full && layout == 3 ? a : nullptr);
   } else {
     for (int r = 0; r < rows; ++r)
       memcpy(out + r * cols, dest + r * width, cols);

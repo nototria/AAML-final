@@ -104,7 +104,12 @@ module Exec(
     // ALU
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
+    ,output wire [31:0] target_sum_o
+    ,output wire [31:0] launch_a_o, launch_b_o
     // Branch
+    ,output wire [2:0]  cmp_op_o
+    ,output wire        br_equal_o
+    ,output wire        br_less_o
     ,output wire        br_taken_o
 
     // load/store address + mask + rotated store-data, computed here instead of lsu.v (Phase 1 roadmap)
@@ -144,10 +149,9 @@ module Exec(
 wire [31:0] reg_rd_data1_o;
 wire [31:0] reg_rd_data2_o;
 
-wire ALU_sel1_o;
 wire ALU_sel2_o;
 
-wire [2:0] cmp_op_o;
+
 wire [11:0] csr_addr_o;
 wire is_csr_o;
 wire SYS_done;
@@ -183,7 +187,6 @@ PipelineRegister #(.WIDTH(32)) reg_ras_predicted_pc (.clk(clk), .rst_n(rst_n), .
 PipelineRegister #(.WIDTH(1))  reg_jalr_target_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_valid_i), .data_o(jalr_target_valid_o));
 PipelineRegister #(.WIDTH(32)) reg_jalr_target       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_i),       .data_o(jalr_target_o));
 // ALU
-PipelineRegister #(.WIDTH(1))  reg_ALU_sel1  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_sel1_i), .data_o(ALU_sel1_o));
 PipelineRegister #(.WIDTH(1))  reg_ALU_sel2  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_sel2_i), .data_o(ALU_sel2_o));
 PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_ctrl_i), .data_o(ALU_ctrl_o));
 // cmp
@@ -278,20 +281,30 @@ assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
 assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
-// ALU src
-wire [31:0] ALU_src1, ALU_src2;
-Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
-    .sel(ALU_sel1_o),
-    .s0(pc_o),
-    .s1(reg_fwd_data1_o),
-    .out(ALU_src1)
-);
-Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
-    .sel(ALU_sel2_o),
-    .s0(reg_fwd_data2_o),
-    .s1(imm_o),
-    .out(ALU_src2)
-);
+// Select the local operands in ID. For a PC or immediate, force
+// the local input of the forwarding mux. Only one 3-way mux remains
+// between the EX registers and each ALU operand.
+reg [31:0] local_a, local_b;
+reg [1:0] src_a, src_b;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        local_a <= 0;
+        local_b <= 0;
+        src_a <= 2'd1;
+        src_b <= 2'd1;
+    end else if (en) begin
+        local_a <= clear ? 0 : ALU_sel1_i ? reg_rd_data1_i : pc_i;
+        local_b <= clear ? 0 : ALU_sel2_i ? imm_i : reg_rd_data2_i;
+        src_a <= clear || !ALU_sel1_i ? 2'd1 : fwd1_sel_i;
+        src_b <= clear ||  ALU_sel2_i ? 2'd1 : fwd2_sel_i;
+    end
+end
+wire [31:0] ALU_src1 = src_a == 2'd0 ? wb_data_i :
+                       src_a == 2'd2 ? MEM_fwd_data_i : local_a;
+wire [31:0] ALU_src2 = src_b == 2'd0 ? wb_data_i :
+                       src_b == 2'd2 ? MEM_fwd_data_i : local_b;
+// Branches and JAL select PC. JALR selects the forwarded register.
+assign target_sum_o = ALU_src1 + imm_o;
 
 assign bypass_start = EX_start_o && (|bypass_sel_o);
 assign ALU_start = EX_start_o && (|ALU_ctrl_o);
@@ -299,10 +312,14 @@ assign Br_start  = EX_start_o && (is_br_o || is_j_o);
 assign SYS_start = EX_start_o && is_csr_o;
 assign MUL_DIV_start_o = EX_start_o && is_MUL_DIV_o;
 assign NPU_start_o = EX_start_o && is_npu_o;
-wire is_mem_op_w = mem_wr_en_o || mem_rd_en_o
-                || (mem_ctrl_o[1:0] == 2'b11)      // Zicbom cbo.*
-                || (mem_ctrl_o[2:1] == 2'b11);     // fence.i
-assign mem_req_o = EX_start_o && is_mem_op_w;
+// Memory operations complete EX on their first cycle. Register the
+// launch condition at decode to shorten the path to fetch admission.
+wire mem_op_in = mem_wr_en_i || mem_rd_en_i ||
+                 mem_ctrl_i[1:0] == 2'b11 || mem_ctrl_i[2:1] == 2'b11;
+PipelineRegister #(.WIDTH(1)) reg_mem_req(
+    .clk(clk), .rst_n(rst_n), .clear(clear), .en(en),
+    .data_i(pc_valid_i && is_impl_i && mem_op_in), .data_o(mem_req_o)
+);
 
 // Load/store address + byte mask + rotated store-data =====
 // decode mirrors lsu.v's former lb_inst/lh_inst/.../sw_inst (now computed here, one cycle earlier)
@@ -396,14 +413,31 @@ assign bypass_done = bypass_start;
 
 // Branch Unit =================
 wire Br_done;
+// A WB bypass selected in ID always comes from MEM_result. An
+// instruction that consumes a pending load has to wait in ID. Fold
+// this bypass into the branch registers so the comparison only
+// needs to choose between the captured operand and a live EX result.
+// Branches and MUL/DIV consume these operands only in the first
+// EX cycle, so bubbles and long instructions need no clear or hold.
+reg [31:0] branch_src1, branch_src2;
+always @(posedge clk) begin
+    branch_src1 <= (fwd1_sel_i == 2'd0) ? MEM_fwd_data_i : reg_rd_data1_i;
+    branch_src2 <= (fwd2_sel_i == 2'd0) ? MEM_fwd_data_i : reg_rd_data2_i;
+end
+
+// MUL/DIV also samples only on launch, before operand hold.
+assign launch_a_o = EX_fwd1_sel[1] ? MEM_fwd_data_i : branch_src1;
+assign launch_b_o = EX_fwd2_sel[1] ? MEM_fwd_data_i : branch_src2;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
     // Branches resolve on the first EX cycle, before any operand hold.
-    .reg_rd_data1(current_fwd_data1),
-    .reg_rd_data2(current_fwd_data2),
+    .reg_rd_data1(launch_a_o),
+    .reg_rd_data2(launch_b_o),
 
+    .equal_o(br_equal_o),
+    .less_o(br_less_o),
     .br_taken(br_taken_o)
 );
 assign Br_done = Br_start;
@@ -421,7 +455,7 @@ assign SYS_done = SYS_start;
 // EX done logic
 //
 // Memory is dispatch-and-forget again: mem_req_o itself (the EX_start_o pulse
-// for a load/store/CBO/fence.i, already qualified by is_mem_op_w) is what
+// for a load/store/CBO/fence.i, already qualified by mem_op_in) is what
 // retires the instruction out of EX, not a completion strobe. EX no longer
 // knows or cares when the access actually finishes -- MEM.v owns that, using
 // the request register it already latches off this same mem_req_o pulse.

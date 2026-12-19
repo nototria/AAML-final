@@ -103,22 +103,8 @@ wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 // only ever *removes* flushes RAS already verified were unnecessary, never
 // adds new ones.
 //
-// Deliberately compares against EX_jalr_target_out (ID's cheap,
-// hazard-checked speculative target -- see id_jalr_target/id_rs1_hazard
-// above), NOT ALU_out/control_target: the first version of this compared
-// against ALU_out directly, which needs ForwardUnit's compare + the ALU's
-// carry-chain adder to settle first. Since this feeds br_flush's
-// *condition* (not just redirect_pc_o's value, which already tolerated
-// ALU_out's latency safely), that put ALU_out on the path to
-// redirect_valid_o -- which fans out to the whole 16-deep frontend
-// instruction buffer's flush logic -- and blew timing by -2.8ns (1808
-// failing endpoints) when first tried. When EX_jalr_target_valid_out is 0
-// (ID detected a same-cycle rs1 hazard, so its early read couldn't be
-// trusted), force a flush rather than trust a possibly-stale target --
-// exactly the "unsure -> fall back to always flush" rule this was designed
-// around. redirect_pc_o's actual VALUE still comes from control_target
-// (ALU_out) either way (see below) -- only the flush *decision* changed,
-// and only for RAS-predicted returns.
+// Compare the speculative JALR target only when ID found no hazard.
+// The real redirect always uses forwarded operands in EX.
 // EX_done is a 1-cycle pulse, and EX_en is derived straight from it
 // (PipelineCtrl.v: EX_en = ~EX_own_stall = EX_done) -- mem_busy only ever
 // gates admission (pc_en/ID_en) and EX_clear, never EX_en itself, so the
@@ -129,8 +115,15 @@ wire        control_resolved = EX_pc_valid_out && EX_done &&
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
-wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
+// Branches and jumps always add the immediate. Keep the shifter and
+// the general ALU result mux out of the PC and BTB paths.
+wire [31:0] target_sum, launch_a, launch_b;
+wire [31:0] control_target = {target_sum[31:2], 2'b00};
+// Select the recovery address before the forwarded operands arrive.
+// A conditional misprediction reverses the predicted direction. Jumps
+// always use their target and fence redirects always use PC + 4.
+wire recover_taken = EX_is_j_out || (EX_is_br_out && !EX_pred_taken_out);
+wire [31:0] control_next_pc = recover_taken ? control_target : EX_pc_p4_out;
 
 // Conditional branches compare only the predicted and resolved directions.
 // Direct JAL targets are invariant, so a BTB hit needs no EX target compare.
@@ -140,16 +133,33 @@ wire EX_jalr_mispredicted = EX_ras_predicted_out &&
      ({EX_jalr_target_out[31:2], 2'b0} != EX_ras_predicted_pc_out));
 wire EX_jalr_needs_flush = EX_is_jalr &&
     (!EX_ras_predicted_out || EX_jalr_mispredicted);
-wire control_direction_miss =
-    (EX_is_br_out && (EX_pred_taken_out != br_taken)) ||
+// Decode the direction test while the forwarded operands settle.
+// The six inputs of the final redirect LUT are the two compares,
+// predicate select, inversion, branch enable and early redirect.
+wire br_equal, br_less;
+wire cmp_valid = EX_cmp_op_out[2:1] != 2'b11;
+wire cmp_equality = EX_cmp_op_out[2:1] == 2'b00;
+wire cmp_invert = EX_cmp_op_out[0] ^ EX_pred_taken_out;
+wire test_branch = control_resolved && EX_is_br_out && !EX_is_j_out && cmp_valid;
+wire branch_miss = test_branch && ((cmp_equality ? br_equal : br_less) ^ cmp_invert);
+// Include the decoder's default and overlapping jump/branch cases.
+wire fixed_miss = control_resolved && (
     (EX_is_j_out && !EX_is_jalr && !EX_pred_taken_out) ||
-    EX_jalr_needs_flush;
-wire control_mispredict = control_resolved &&
-                          control_direction_miss;
+    EX_jalr_needs_flush ||
+    (EX_is_br_out && (EX_is_j_out || !cmp_valid) && (EX_pred_taken_out ^ cmp_valid)));
+wire control_mispredict = fixed_miss || branch_miss;
 
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-wire redirect_flush = control_mispredict | fencei_flush;
+// Precompute the four possible flush decisions before comparing
+// forwarded registers. Bit i uses i = {less, equal}. Only the final
+// four-way select depends on the comparison and fits in one LUT6.
+wire [3:0] branch_truth = cmp_equality ? 4'b1010 : 4'b1100;
+(* keep = "true" *) wire [3:0] flush_cases;
+assign flush_cases = {4{fixed_miss | fencei_flush}} |
+                     ({4{test_branch}} & (branch_truth ^ {4{cmp_invert}}));
+wire redirect_flush = br_less ? (br_equal ? flush_cases[3] : flush_cases[2]) :
+                                (br_equal ? flush_cases[1] : flush_cases[0]);
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
@@ -165,12 +175,14 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_block, ras_candidate;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
-    : ras_predict_pc;
+// ras_predict_valid = ras_candidate & ~ras_block & ~redirect_flush.
+// Absorb the flush mask here while keeping it on every RAS state update.
+(* keep = "true" *) wire early_redirect;
+assign early_redirect = fixed_miss | fencei_flush | (ras_candidate & ~ras_block);
+assign redirect_valid_o = early_redirect | branch_miss;
+assign redirect_pc_o    = redirect_flush ? control_next_pc : ras_predict_pc;
 
 assign invalidate_o = fencei_flush;
 
@@ -212,7 +224,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_block_o (ras_block)
 );
 
 wire        ID_pc_valid_out;
@@ -238,7 +250,7 @@ Decode m_ID(
     .is_npu_o        (is_npu), .bypass_sel_o    (bypass_sel), .fetch_invalid_o (fetch_invalid), .is_impl_o       (is_impl)
 );
 
-// en reuses EX_en so the stack only mutates -- and ras_predict_valid only
+// en reuses EX_en so the stack pointer only changes and ras_predict_valid only
 // pulses -- on the exact cycle ID's content is genuinely captured into EX
 // (see RAS.v's header comment). clear uses ras_clear, a pessimistic version
 // of EX_clear with the mem_confirmed_hit_i-dependent (dcache-tag-compare-
@@ -252,6 +264,7 @@ RAS m_RAS(
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
+    .predict_candidate_o (ras_candidate),
     .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
 );
 
@@ -342,7 +355,9 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
+    .cmp_op_o (EX_cmp_op_out), .br_equal_o (br_equal), .br_less_o (br_less),
     .br_taken_o       (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .target_sum_o     (target_sum), .launch_a_o (launch_a), .launch_b_o (launch_b),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -576,8 +591,8 @@ assign funct7_o  = npu_funct7_r;
 assign NPU_start = npu_start_r;
 
 MUL_DIV_top m_MUL_DIV_top(
-    .clk           (clk), .rst_n         (rst_n), .data1         (EX_fwd_data1),
-    .data2         (EX_fwd_data2), .MUL_DIV_start (MUL_DIV_start), .MUL_DIV_ctrl  (EX_MUL_DIV_ctrl_out),
+    .clk           (clk), .rst_n         (rst_n), .data1         (launch_a),
+    .data2         (launch_b), .MUL_DIV_start (MUL_DIV_start), .MUL_DIV_ctrl  (EX_MUL_DIV_ctrl_out),
     .MUL_DIV_out   (MUL_DIV_out), .MUL_done_o    (MUL_done), .DIV_done_o    (DIV_done)
 );
 
@@ -586,6 +601,7 @@ MUL_DIV_top m_MUL_DIV_top(
 wire        mem_hit;
 wire [31:0] mem_dcache_daddr, mem_dcache_data;
 wire [ 3:0] mem_dcache_mask;
+wire [ 8:0] mem_lookup_idx;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
 wire [31:0] mem_writeback_value;
@@ -626,6 +642,7 @@ MEM m_MEM (
     .mem_busy_o          (mem_busy),
     .mem_confirmed_hit_o (mem_confirmed_hit),
 
+    .ex_index_i          (EX_mem_addr_out[13:5]), .lookup_idx_o (mem_lookup_idx),
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
@@ -680,14 +697,15 @@ wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
-// Resolve dependencies in ID for the cycle when this instruction enters
-// EX. Mirror the EX/MEM register's hold, clear and pending-buffer drain
-// cases. The always-enabled WB register qualifies writes in Writeback.v.
-wire [4:0] next_mem_rd = !MEM_en ? MEM_rd :
-                         buffer_valid ? pending_rd : EX_rd_out;
-wire next_mem_write = !MEM_en ? MEM_reg_wr_en :
-                      !MEM_clear && (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en);
-wire next_wb_write = wb_reg_wr_en && wb_pc_valid && wb_is_impl;
+// For an admitted instruction, the next MEM producer can only be
+// a pending drain or the current EX result. A held MEM slot belongs
+// to a memory access, and admitting a second result into the buffer
+// blocks ID on that edge. A consumer of a completing load still
+// stalls in ID and gets the value from Register's write-through.
+// Thus forwarding selects do not depend on the LSU's response time.
+wire [4:0] next_mem_rd = buffer_valid ? pending_rd : EX_rd_out;
+wire next_mem_write = buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en;
+wire next_wb_write = MEM_reg_wr_en;
 ForwardUnit m_Forward (
     .EX_rs1(decode_rs1), .EX_rs2(decode_rs2), .EX_rs3(decode_rs3),
     .MEM_rd(next_mem_rd), .MEM_reg_wr_en(next_mem_write),
@@ -696,7 +714,7 @@ ForwardUnit m_Forward (
 );
 
 dcache_pro m_dcache (
-    .ex_index_i        (EX_mem_addr_out[13:5]), .mem_tag_i (MEM_mem_addr[31:14]),
+    .ex_index_i        (mem_lookup_idx), .mem_tag_i (MEM_mem_addr[31:14]),
     .fast_hit_o        (fast_hit),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),

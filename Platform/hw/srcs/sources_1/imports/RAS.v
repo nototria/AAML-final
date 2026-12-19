@@ -15,7 +15,7 @@
 //
 // en/clear are the SAME EX_en/EX_clear Exec.v's own PipelineRegisters use --
 // reusing them (rather than re-deriving a departure condition) guarantees
-// the stack only mutates, and predict_valid_o only pulses, on the exact
+// the pointer only advances, and predict_valid_o only pulses, on the exact
 // cycle ID's content is genuinely captured into EX: never repeated across a
 // stall cycle (en=0 holds), and never fired for a wrong-path instruction
 // about to be squashed (redirect_flush forces clear=1, which also blocks
@@ -38,13 +38,14 @@ module RAS #(
     input  wire [4:0]  id_rs1,
     input  wire [31:0] id_pc_p4,
 
+    output wire        predict_candidate_o,
     output wire        predict_valid_o,
     output wire [31:0] predict_pc_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
 
-reg [31:0] stack [0:DEPTH-1];
+(* ram_style = "distributed" *) reg [31:0] stack [0:DEPTH-1];
 reg [PTR_W-1:0] sp; // number of entries currently on the stack
 
 wire is_jal      = (id_inst & `INST_JAL_MASK)  == `INST_JAL;
@@ -57,8 +58,18 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+// Frontend redirect needs to know that a return could redirect if
+// no EX flush occurs. Only fire and predict_valid_o update state.
+assign predict_candidate_o = en & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = predict_candidate_o & ~clear;
 assign predict_pc_o    = stack[sp - 1'b1];
+
+// The entry at sp is free. Writing it speculatively cannot change
+// a live prediction, even on a flush. Only an accepted push advances
+// sp to expose the new entry. Keep the late clear out of the RAM.
+always @(posedge clk)
+    if (is_call && sp != DEPTH[PTR_W-1:0])
+        stack[sp] <= id_pc_p4;
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
@@ -71,7 +82,6 @@ always @(posedge clk or negedge rst_n) begin
             // EX-verified flush -- a missed prediction opportunity, not a
             // correctness risk.
             if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
                 sp <= sp + 1'b1;
             end
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin

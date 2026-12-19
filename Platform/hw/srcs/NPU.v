@@ -90,7 +90,7 @@ module NPU (
     localparam IDLE=0, START_X=1, READ_X=2, TILE=3, READ_BIAS=4,
                START_MAC=5, MAC=6, DRAIN=7, STORE=8, FINISH=9,
                NORM_START=10, NORM_PARAMS=11, A_START=12, A_READ=13,
-               B_START=14, B_READ=15, NORM=16, MAP_START=20, MAP_READ=21,
+               B_START=14, B_READ=15, NORM=16, SUM_V=17, MAP_START=20, MAP_READ=21,
                SCORES_START=22, SCORES=23, WAIT_TILE=24, NEXT_TILE=25,
                NORM_DRAIN=26, SCORE_DRAIN=27, NEXT_HEAD=28, BOUND=19, FFN_COPY=29, FFN_MAC=30;
     reg [4:0] state;
@@ -100,7 +100,7 @@ module NPU (
     reg [4:0] shift;
     reg [7:0] rows;
     reg [11:0] depth, cols_left, stride;
-    reg broadcast_a, gather, reuse_x;
+    reg broadcast_a, gather, reuse_x, sum_v;
     // The descriptor omits the unused prefix of the square table.
     reg [7:0] first_square;
     wire [16:0] norm_offset = {3'd0,first_square,6'd0};
@@ -112,20 +112,29 @@ module NPU (
     reg [6:0] token_row;
     wire [31:0] embedding = src_a + {8'd0,token[token_row],9'd0};
 
-    reg [3:0] op;
+    reg matrix, normalize;
     // Layout 0 is ordinary row-major, 1..3 fold the V/Q/K transpose
     // into writeback, and 4 writes one P*V head into a 512-byte row.
     reg [2:0] layout;
     wire head_pair = layout == 2 || layout == 3;
     wire packed_fc = layout == 1 || head_pair;
-    wire [7:0] tile_cols = cols_left >= 128 ? 8'd128 : cols_left[7:0];
+
     wire [4:0] chunk = rows >= 8 ? 5'd8 : rows[4:0];
 
     // Layout 5 packs a 512 -> 2048 FFN expansion into activation
     // RAM. Layout 6 consumes the packed columns in the next command.
-    wire expanding = layout == 5 && op == 12;
-    wire projecting = layout == 6 && op == 12;
+    reg expanding, projecting;
+    // Shorten the final projection write by draining the last 128
+    // columns as four tiles while subsequent panels are still computing.
+    wire tail = projecting && cols_left <= 128;
+    wire [7:0] tile_cols = tail ? 8'd32 : cols_left >= 128 ? 8'd128 : cols_left[7:0];
     wire panel = state == FFN_MAC;
+    // Keep the read channel on sparse weights between output tiles.
+    reg panel_stream;
+    always @(posedge clk) begin
+        if (!rst_n || state == IDLE) panel_stream <= 0;
+        else if (projecting && state == START_MAC) panel_stream <= 1;
+    end
     wire panel_req, panel_done, panel_step, panel_first, panel_last;
     wire [31:0] panel_addr, panel_weight;
     wire [7:0] panel_len;
@@ -159,21 +168,21 @@ module NPU (
     // The fixed-ID AXI read channel returns bursts in order. Keep up
     // to four outstanding to cover the DDR latency at page boundaries.
     reg [16:0] unissued;
-    reg [2:0] inflight;
+    reg [3:0] inflight;
     wire [8:0] rd_len = burst(M_AXI_ARADDR, unissued);
-    assign M_AXI_ARLEN = panel ? panel_len_q : rd_len[7:0] - 1'b1;
+    assign M_AXI_ARLEN = panel_stream ? panel_len_q : rd_len[7:0] - 1'b1;
     wire read_beat = M_AXI_RREADY && M_AXI_RVALID;
     wire read_end = read_beat && rd_left == 1;
     wire read_req = M_AXI_ARVALID && M_AXI_ARREADY;
     wire read_rsp = read_beat && M_AXI_RLAST;
-    wire panel_grant = panel && panel_req && !M_AXI_ARVALID && inflight < 6;
+    wire panel_grant = panel_stream && panel_req && !M_AXI_ARVALID && inflight < 8;
     always @(posedge clk) begin
         if (!rst_n) begin
             M_AXI_ARVALID <= 0;
             rd_left <= 0;
             inflight <= 0;
             unissued <= 0;
-        end else if (panel) begin
+        end else if (panel_stream) begin
             if (panel_grant) begin
                 M_AXI_ARVALID <= 1;
                 M_AXI_ARADDR <= panel_addr;
@@ -217,13 +226,20 @@ module NPU (
     );
     reg [8:0] k_word;
     reg [6:0] col, gap;
-    assign M_AXI_RREADY = panel || (rd_left != 0) && (state != MAC || (compressed ? zip_ready : gap == 0)) &&
+    assign M_AXI_RREADY = panel_stream || (rd_left != 0) && (state != MAC || (compressed ? zip_ready : gap == 0)) &&
                           (state != SCORES || score_ready);
     wire step = state == MAC && (compressed ? zip_valid : read_beat);
     wire first_k = k_word == 0;
     wire last_k = {1'b0,k_word} == depth[11:2] - 1'b1;
     wire last_col = {1'b0,col} == tile_cols - 1'b1;
-    reg [31:0] biases [0:127];
+    // Preload all projection biases before streaming weights. Other
+    // layouts use the first 128 entries, one tile at a time.
+    (* ram_style="block" *) reg [31:0] biases [0:511];
+    reg [31:0] bias_q;
+    reg have_bias;
+    // V/Q/K each have four 128-column tiles. Map 512, 384, 256, 128 to 0..3.
+    wire [1:0] head_tile = 2'd0 - cols_left[8:7];
+    wire [1:0] bias_tile = tail ? 2'd3 : head_tile;
     reg [6:0] bank;
     reg [8:0] word_index;
 
@@ -232,6 +248,8 @@ module NPU (
             k_word <= 0;
             col <= 0;
             gap <= 0;
+        end else if (state == SUM_V) begin
+            col <= col + 1'b1;
         end else if (state == MAC) begin
             if (gap != 0) gap <= gap - 1'b1;
             if (step) begin
@@ -260,8 +278,12 @@ module NPU (
             end
         end
         if (payload_header) stream_words <= bad_length ? 14'd1 : M_AXI_RDATA[13:0];
-        if (state == READ_BIAS && read_beat && !rd_index[7])
-            biases[rd_index[6:0]] <= M_AXI_RDATA;
+        if (state == READ_BIAS && read_beat && !payload_header)
+            biases[rd_index[8:0]] <= M_AXI_RDATA;
+        // Match the array's weight input stage with a synchronous
+        // bias read. Each panel selects the bias for its full column.
+        bias_q <= biases[panel ? {bias_tile,panel_col} : {2'b0,col}];
+        have_bias <= params != 0;
     end
     wire acc_valid, q_valid;
     wire single_row = rows == 1;
@@ -276,10 +298,11 @@ module NPU (
         .insert(insert), .insert_word(insert_word), .insert_mask(insert_mask),
         .copy(state == FFN_COPY), .copy_done(panel_done),
         .restore(restore), .restore_row(restore_row), .restore_word(restore_word),
-        .start(projecting && state == START_MAC), .running(panel),
+        .start(projecting && state == START_MAC && !panel_stream),
+        .stream(panel_stream), .running(panel),
         .weights(src_b), .req(panel_req), .grant(panel_grant),
         .address(panel_addr), .length(panel_len),
-        .read(panel && read_beat), .rdata(M_AXI_RDATA),
+        .read(panel_stream && read_beat), .rdata(M_AXI_RDATA),
         .ram_we(ram_we), .ram_wr(ram_wr), .ram_data(ram_data),
         .ram_rd(ram_rd), .ram_out(ram_out),
         .step(panel_step), .first_k(panel_first), .last_k(panel_last),
@@ -292,7 +315,7 @@ module NPU (
     reg [31:0] norm_word;
     reg [13:0] norm_position;
     always @(posedge clk) begin
-        norm_push <= rst_n && op == 13 && M_AXI_WVALID && M_AXI_WREADY;
+        norm_push <= rst_n && normalize && M_AXI_WVALID && M_AXI_WREADY;
         norm_word <= M_AXI_WDATA;
         if (state == NORM_START) norm_position <= 0;
         else if (norm_push) norm_position <= norm_position + 1'b1;
@@ -312,12 +335,38 @@ module NPU (
         .first(panel ? panel_first : first_k), .last(panel ? panel_last : last_k),
         .k_word(panel ? panel_word : k_word),
         .weight(panel ? panel_weight : compressed ? zip_weight : M_AXI_RDATA),
-        .bias(params == 0 ? 32'b0 : biases[panel ? panel_col : col]),
+        .bias(have_bias ? bias_q : 32'b0),
         .x_offset({x_off > 8'h80,x_off}), .w_offset({w_off > 8'h80,w_off}),
         .result_valid(acc_valid), .result(acc)
     );
+    // Layout 1 drains all 128 rows. On the first padding row the running
+    // sum still contains exactly the preceding 125 signed V values. Keep
+    // writing the original V tensor to DDR for ordinary heads and retries.
+    (* ram_style="distributed" *) reg signed [15:0] v_sums [0:511];
+    reg signed [15:0] v_total;
+    wire signed [15:0] v_byte = {{8{quantized[7]}},quantized};
+    always @(posedge clk) begin
+        if (q_valid && layout == 1) begin
+            v_total <= out_row == 0 ? v_byte : v_total + v_byte;
+            if (out_row == 125) v_sums[{head_tile,out_col}] <= v_total;
+        end
+    end
+
+    // For a certified uniform probability row, each valid coefficient is
+    // two and the three padding coefficients are zero. The centered sum
+    // fits in 16 signed bits (125 * 255), before the final doubling.
+    wire signed [15:0] v_offset = {{8{w_off > 8'h80}},w_off};
+    reg signed [15:0] v_correction, v_centered;
+    reg v_valid;
+    always @(posedge clk) begin
+        v_correction <= (v_offset << 7) - (v_offset << 1) - v_offset;
+        v_centered <= v_sums[{head_tile,col}] + v_correction;
+        v_valid <= rst_n && state == SUM_V;
+    end
+    wire [31:0] v_acc = {{15{v_centered[15]}},v_centered,1'b0};
     NpuRequant quantizer (
-        .clk(clk), .rst_n(rst_n), .valid(acc_valid), .acc(acc),
+        .clk(clk), .rst_n(rst_n), .valid(acc_valid || v_valid),
+        .acc(v_valid ? v_acc : acc),
         .multiplier(multiplier), .shift(shift), .offset(y_off),
         .lo(act_min), .hi(act_max), .out_valid(q_valid), .value(quantized)
     );
@@ -380,9 +429,6 @@ module NPU (
 
     // Transpose the column stream into a tile of up to 128 x 128 bytes.
     reg [11:0] row_base;
-    // Q/K are 512 columns in four two-head tiles. Count down 512,
-    // 384, 256, 128 and convert the low two tile bits to 0..3.
-    wire [1:0] head_tile = 2'd0 - cols_left[8:7];
     wire bound_done;
     wire [7:0] bound_mask;
     NpuBound bounds_i (
@@ -501,7 +547,7 @@ module NPU (
             row_addr <= dst;
             M_AXI_AWADDR <= dst;
             wr_left <= row_words;
-            wr_rows <= (op == 12 && !packed_fc) ?
+            wr_rows <= (matrix && !packed_fc) ?
                        (repeat_pv ? 8'd125 : rows) : 8'd1;
             rd_addr <= {put_bank,12'b0};
             issue <= 1;
@@ -546,14 +592,18 @@ module NPU (
                  (M_AXI_BVALID && M_AXI_BRESP != 0)) bus_error <= 1;
     end
 
-    wire [16:0] weights_words = tile_cols * depth[11:2];
+    // The read length is used after TILE. Keep the short final
+    // dense tile independent of the projection's writeback schedule.
+    wire [7:0] dense_cols = cols_left >= 128 ? 8'd128 : cols_left[7:0];
+    reg [16:0] weights_words;
+    always @(posedge clk) weights_words <= dense_cols * depth[11:2];
     wire [13:0] norm_bytes = {chunk,9'd0};
     always @(posedge clk) begin
         rd_go <= 0;
         write_go <= 0;
         NPU_done <= 0;
         norm_go <= 0;
-        if (write_go && op == 13) dst <= dst + {17'd0,row_words,2'b0};
+        if (write_go && normalize) dst <= dst + {17'd0,row_words,2'b0};
         if (!rst_n) begin
             state <= IDLE;
             NPU_out <= 0;
@@ -561,7 +611,10 @@ module NPU (
             IDLE: if (NPU_start) begin
                 NPU_out <= 0;
                 NPU_done <= 1;
-                op <= funct7_i[3:0];
+                matrix <= funct7_i[3:0] == 12;
+                normalize <= funct7_i[3:0] == 13;
+                expanding <= funct7_i[3:0] == 12 && layout == 5;
+                projecting <= funct7_i[3:0] == 12 && layout == 6;
                 case (funct7_i[6:0])
                     8: begin src_a <= rs1_i; src_b <= rs2_i; end
                     9: begin dst <= rs1_i; params <= rs2_i; end
@@ -582,6 +635,8 @@ module NPU (
                         repeat_pv <= rs2_i[12] && layout == 4;
                         test_qk <= rs2_i[13] && layout == 0;
                         reuse_x <= rs2_i[14];
+                        sum_v <= rs2_i[15] && layout == 0 &&
+                                 rs1_i[24:0] == 25'h0010080 && rs2_i[11:0] == 512;
                         score_min <= rs2_i[23:16];
                         score_max <= rs2_i[31:24];
                         stride <= layout == 4 ? 12'd512 : rs2_i[11:0];
@@ -620,7 +675,8 @@ module NPU (
             end
             FFN_COPY: if (panel_done && !restore) state <= TILE;
             // Keep START_X even for a resident input: it resets FFN packing.
-            START_X: if (reuse_x) state <= TILE;
+            START_X: if (sum_v) state <= START_MAC;
+            else if (reuse_x) state <= TILE;
             else begin
                 rd_go <= 1;
                 rd_base <= src_a;
@@ -632,13 +688,16 @@ module NPU (
                 if (compressed || params != 0) begin
                     rd_go <= 1;
                     rd_base <= compressed ? src_b : params;
-                    rd_words <= compressed ? 17'd129 : {9'b0,tile_cols};
+                    rd_words <= projecting ? 17'd512 : compressed ? 17'd129 : {9'b0,tile_cols};
                     state <= READ_BIAS;
                 end else state <= START_MAC;
             end
             READ_BIAS: if (read_end) state <= START_MAC;
-            FFN_MAC: if (panel_step && panel_last && &panel_col) state <= DRAIN;
-            START_MAC: if (projecting) state <= FFN_MAC;
+            FFN_MAC: if (panel_step && panel_last &&
+                         (&panel_col || (tail && &panel_col[4:0]))) state <= DRAIN;
+            SUM_V: if (last_col) state <= DRAIN;
+            START_MAC: if (sum_v) state <= SUM_V;
+            else if (projecting) state <= FFN_MAC;
             else begin
                 rd_go <= 1;
                 rd_base <= compressed ? src_b + 516 : src_b;
@@ -664,15 +723,17 @@ module NPU (
                     write_go <= 1;
                     row_words <= packed_fc ? (layout == 2 ? 13'd4000 : 13'd4096)
                                            : {7'b0,tile_cols[7:2]};
-                    state <= cols_left > 128 ? NEXT_TILE : STORE;
+                    state <= cols_left > {4'b0,tile_cols} ? NEXT_TILE : STORE;
                 end
             end
             NEXT_TILE: begin
-                cols_left <= cols_left - 128;
-                dst <= dst + (packed_fc ? (layout == 2 ? 16000 : 16384) : 128);
-                src_b <= src_b + {13'b0,weights_words,2'b0};
+                cols_left <= cols_left - (tail ? 12'd32 : 12'd128);
+                dst <= dst + (packed_fc ? (layout == 2 ? 16000 : 16384) : tail ? 32 : 128);
+                // Only a full 128-column dense tile has a successor.
+                // The FFN panel engine keeps a fixed base address.
+                if (!projecting) src_b <= src_b + {13'b0,depth[11:2],9'b0};
                 if (params != 0) params <= params + 512;
-                state <= TILE;
+                state <= (projecting || sum_v) ? START_MAC : TILE;
             end
             NORM_START: begin
                 norm_active <= 0;

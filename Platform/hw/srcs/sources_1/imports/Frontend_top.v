@@ -124,7 +124,7 @@ end
         .rm_data        (rm_data)
     );
 
-    Inst_buf m_inst_buf (
+    Inst_buf #(.FETCH_RESERVED(1'b1)) m_inst_buf (
         .clk            (clk),   
         .rst_n          (rst_n),
         .push_valid_i   (ibuf_push),

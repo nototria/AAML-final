@@ -18,18 +18,8 @@ module MUL_DIV_top (
     wire MUL_done, DIV_done;
     wire [31:0] MUL_out, DIV_out;
 
-    // Which unit the in-flight operation belongs to.
-    //
-    // The old output mux was
-    //     MUL_done ? MUL_out : DIV_done ? DIV_out : 0
-    // which collapsed to zero the moment *_done deasserted. That is why
-    // Backend_top.v needed EX_hold_MUL_DIV to snapshot the value. Latching the
-    // selector at dispatch instead keeps MUL_out -- the DSP's own output
-    // register -- readable for as long as the MEM slot holds the multiply.
-    //
-    // DIV_out still has to be snapshotted: SRTDivider's stages are clocked
-    // unconditionally (DIV_Reg.v wires every en to 1'b1), so its result is
-    // valid only on the cycle DIV_done is high.
+    // Latch the unit at dispatch. The multiplier and divider each
+    // retain their result after the completion pulse.
     reg sel_div;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)             sel_div <= 1'b0;

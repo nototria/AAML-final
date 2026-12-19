@@ -6,6 +6,8 @@ module BranchUnit (
     input signed [31:0] reg_rd_data1,
     input signed [31:0] reg_rd_data2,
 
+    output equal_o,
+    output less_o,
     output br_taken // inst br taken
 );
 // 0 beq
@@ -15,20 +17,13 @@ module BranchUnit (
 // 4 bltu
 // 5 bgeu
 
-reg inst_br_taken;
-always @(*)begin
-    case(cmp_op)
-        3'b000: inst_br_taken = (is_br & (reg_rd_data1 == reg_rd_data2)) | is_j; // beq
-        3'b001: inst_br_taken = (is_br & (reg_rd_data1 != reg_rd_data2)) | is_j; // bne
-        3'b010: inst_br_taken = (is_br & (reg_rd_data1 < reg_rd_data2)) | is_j; // blt
-        3'b011: inst_br_taken = (is_br & (reg_rd_data1 >= reg_rd_data2)) | is_j; // bge
-        3'b100: inst_br_taken = (is_br & ($unsigned(reg_rd_data1) < $unsigned(reg_rd_data2))) | is_j; // bltu
-        3'b101: inst_br_taken = (is_br & ($unsigned(reg_rd_data1) >= $unsigned(reg_rd_data2))) | is_j; // bgeu
-        default: inst_br_taken = 0; // default case
-    endcase
-end
-
-assign br_taken = inst_br_taken;
-
+// Bias the sign bit for a signed comparison. Equality is independent
+// of signedness. Both raw predicates also feed redirect selection.
+assign equal_o = reg_rd_data1 == reg_rd_data2;
+assign less_o = {reg_rd_data1[31] ^ cmp_op[1], reg_rd_data1[30:0]} <
+                {reg_rd_data2[31] ^ cmp_op[1], reg_rd_data2[30:0]};
+wire pred = (cmp_op[2:1] == 2'b00) ? equal_o : less_o;
+assign br_taken = (cmp_op[2:1] != 2'b11) &&
+                  (is_j || (is_br && (pred ^ cmp_op[0])));
 
 endmodule

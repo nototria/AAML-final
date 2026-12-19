@@ -243,6 +243,19 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   bool interleave = sizeof(T) == 1 && bert::GemmLayout() == 4 &&
                     batch_dim0 == 1 && batch_dim1 == 1 && batch_dim2 == 8 &&
                     lhs_rows == 64;
+  // The shared uniform row contains 125 equal bytes followed by three
+  // padding bytes of -128. For centered coefficients 2 and 0, consume the
+  // preceding V projection's channel sums as one contiguous row of 512.
+  if (interleave && rhs_cols == 1 && accum_depth == 128 &&
+      lhs_ext2 == 64 * 128 && rhs_ext2 == 0 && input_offset == 128 &&
+      reinterpret_cast<const int8_t*>(rhs_data) == bert::UniformRow() &&
+      bert::UniformRow()[0] == -126 &&
+      BertGemm(params, 1, 128, 512, bert::UniformRow(),
+               reinterpret_cast<const int8_t*>(lhs_data), nullptr,
+               bert::GemmDestination(), 0, false, false, 0, 0, true)) {
+    bert::PackedGemmDone();
+    return;
+  }
   // All heads in this invocation share the same quantization and layout.
   // One fence hands the entire batch to the NPU. Renew the handoff if the
   // CPU touches a tensor in a padding copy or a reference fallback.

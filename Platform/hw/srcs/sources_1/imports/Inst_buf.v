@@ -1,4 +1,6 @@
-module Inst_buf(
+module Inst_buf #(
+    parameter FETCH_RESERVED = 0
+) (
     input clk,
     input rst_n,
     
@@ -17,66 +19,38 @@ module Inst_buf(
     output        inst_pred_taken_o,
     input         req_inst_i
 );
-	localparam FIFO_DEPTH = 16;
-    wire pc_is_full;
-    wire pc_is_empty;
-    wire inst_is_full;
-    wire inst_is_empty;
-    wire pred_is_full;
-    wire pred_is_empty;
-    wire [4:0] pc_count;
+    // Each accepted fetch carries its address, instruction and prediction
+    // together. The extra pointer bit distinguishes full from empty.
+    (* ram_style = "distributed" *) reg [64:0] entries [0:15];
+    reg [4:0] wr_ptr, rd_ptr;
+    wire [4:0] count = wr_ptr - rd_ptr;
+    assign inst_rdy_o = wr_ptr != rd_ptr;
+    assign push_ready_o = !count[4];
+    assign almost_full_o = count >= 5'd14;
+    assign {inst_pc_o, inst_o, inst_pred_taken_o} =
+        inst_rdy_o ? entries[rd_ptr[3:0]] : 65'd0;
 
-    assign almost_full_o = (pc_count >= FIFO_DEPTH - 2); 
+    // Fetch_ctrl stops issuing at 14 entries. There is at most one
+    // outstanding response, so this producer always has space to push.
+    // In that configuration a late pop only advances the read pointer.
+    wire pop = req_inst_i && inst_rdy_o;
+    wire push = push_valid_i && (FETCH_RESERVED || push_ready_o || pop);
+    always @(posedge clk)
+        if (push)
+            entries[wr_ptr[3:0]] <= {push_pc_i, push_inst_i, push_pred_taken_i};
 
-    assign inst_rdy_o = ~pc_is_empty && ~inst_is_empty && ~pred_is_empty;
-    assign push_ready_o = ~pc_is_full && ~inst_is_full && ~pred_is_full;
-    
-    IB_queue #(
-        .DATASIZE(32),
-        .DEPTH(FIFO_DEPTH)
-    ) m_pc_queue (
-        .clk_i    (clk),         
-        .rst_n    (rst_n),         
-        .data_i   (push_pc_i),  
-        .push_i   (push_valid_i),    
-        .pop_i    (req_inst_i),     
-        .flush_i  (flush),   
-        .count_o  (),
-        .is_full  (pc_is_full), 
-        .is_empty (pc_is_empty),
-        .data_o   (inst_pc_o)   
-    );
-
-    IB_queue #(
-        .DATASIZE(32),
-        .DEPTH(FIFO_DEPTH)
-    ) m_inst_queue (
-        .clk_i    (clk),         
-        .rst_n    (rst_n),         
-        .data_i   (push_inst_i),  
-        .push_i   (push_valid_i),    
-        .pop_i    (req_inst_i),     
-        .flush_i  (flush), 
-        .count_o  (pc_count),
-        .is_full  (inst_is_full), 
-        .is_empty (inst_is_empty),
-        .data_o   (inst_o)   
-    );
-
-    IB_queue #(
-        .DATASIZE(1),
-        .DEPTH(FIFO_DEPTH)
-    ) m_prediction_queue (
-        .clk_i    (clk),
-        .rst_n    (rst_n),
-        .data_i   (push_pred_taken_i),
-        .push_i   (push_valid_i),
-        .pop_i    (req_inst_i),
-        .flush_i  (flush),
-        .count_o  (),
-        .is_full  (pred_is_full),
-        .is_empty (pred_is_empty),
-        .data_o   (inst_pred_taken_o)
-    );
-
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wr_ptr <= 5'd0;
+            rd_ptr <= 5'd0;
+        end else if (flush) begin
+            wr_ptr <= 5'd0;
+            rd_ptr <= 5'd0;
+        end else begin
+            if (push)
+                wr_ptr <= wr_ptr + 5'd1;
+            if (pop)
+                rd_ptr <= rd_ptr + 5'd1;
+        end
+    end
 endmodule

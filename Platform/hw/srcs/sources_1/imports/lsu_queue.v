@@ -20,12 +20,15 @@ module lsu_queue
     output valid_o                  // Pop success
 );
 
-localparam ADDRSIZE = 32;
+// The two-entry load/store queue feeds the early cache set lookup.
+// Keep its empty test local to the occupancy bits.
+localparam ADDRSIZE = (LENGTH > 1) ? $clog2(LENGTH) : 1;
+localparam COUNTSIZE = (DEPTH > 0) ? $clog2(DEPTH + 1) : 1;
 
 reg [DATASIZE-1:0] ram_q[LENGTH-1:0];
 reg [ADDRSIZE-1:0] wr_ptr;
 reg [ADDRSIZE-1:0] rd_ptr;
-reg [ADDRSIZE-1:0] count;
+reg [COUNTSIZE-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);

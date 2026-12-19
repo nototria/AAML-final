@@ -13,27 +13,35 @@ module NpuArray (
 );
     // Register the read address in each group. The matching input stage
     // takes one cycle per tile and keeps the panel mux off the RAM inputs.
-    reg [31:0] weight_q, bias_q;
+    reg [31:0] weight_q;
     reg step_q, first_q, last_q;
     always @(posedge clk) begin
         step_q <= rst_n && step;
         first_q <= first;
         last_q <= last;
         weight_q <= weight;
-        bias_q <= bias;
     end
 
-    reg signed [8:0] centered [0:3], w [0:3];
+    // Center once per group of sixteen rows. Each register feeds
+    // at most eight DSP input stages plus the offset correction.
+    wire signed [8:0] broadcast [0:31];
+    genvar group_id, lane;
+    generate for (group_id=0;group_id<8;group_id=group_id+1) begin : weight_group
+        for (lane=0;lane<4;lane=lane+1) begin : word
+            (* dont_touch="yes" *) reg signed [8:0] centered;
+            reg signed [8:0] weight_in;
+            always @(posedge clk) begin
+                centered <= $signed(weight_q[8*lane +: 8]) + w_offset;
+                weight_in <= centered;
+            end
+            assign broadcast[4*group_id+lane] = weight_in;
+        end
+    end endgenerate
     reg [6:0] valid_pipe, first_pipe, last_pipe;
     reg [6:0] drain;
     reg shifting;
     wire capture = last_pipe[6];
-    integer b;
     always @(posedge clk) begin
-        for (b=0;b<4;b=b+1) begin
-            centered[b] <= $signed(weight_q[8*b +: 8]) + w_offset;
-            w[b] <= centered[b];
-        end
         valid_pipe <= rst_n ? {valid_pipe[5:0],step_q} : 0;
         first_pipe <= {first_pipe[5:0],step_q && first_q};
         last_pipe <= rst_n ? {last_pipe[5:0],step_q && last_q} : 0;
@@ -51,12 +59,12 @@ module NpuArray (
     reg signed [31:0] base, base_q, base_qq, common_bias;
     reg [31:0] bias1, bias2, bias3, bias4;
     always @(posedge clk) begin
-        bias1 <= bias_q;
+        bias1 <= bias;
         bias2 <= bias1;
         bias3 <= bias2;
         bias4 <= bias3;
-        sum4 <= {{2{w[0][8]}},w[0]} + {{2{w[1][8]}},w[1]} +
-                {{2{w[2][8]}},w[2]} + {{2{w[3][8]}},w[3]};
+        sum4 <= {{2{broadcast[0][8]}},broadcast[0]} + {{2{broadcast[1][8]}},broadcast[1]} +
+                {{2{broadcast[2][8]}},broadcast[2]} + {{2{broadcast[3][8]}},broadcast[3]};
         correction <= sum4 * x_offset;
         if (valid_pipe[3])
             base <= (first_pipe[3] ? $signed(bias4) : base) + {{12{correction[19]}},correction};
@@ -68,30 +76,53 @@ module NpuArray (
     wire signed [26:0] chain [0:128];
     assign chain[128] = 0;
     always @(posedge clk) result <= {{5{chain[0][26]}},chain[0]} + common_bias;
+    // Register the selected load source before distributing it.
+    // Reads begin after the tile setup, so this leaves MAC timing intact.
+    reg [6:0] row_in;
+    reg [8:0] word_in;
+    reg [3:0] mask_in;
+    reg [31:0] data_in;
+    always @(posedge clk) begin
+        row_in <= load_row;
+        word_in <= load_word;
+        mask_in <= rst_n && load ? load_mask : 0;
+        data_in <= load_data;
+    end
+
     // Register the write data and both addresses locally for every
-    // group of eight RAM banks. This limits routing delay across the array.
+    // group of four RAM banks. This limits routing delay across the array.
     genvar i,j;
-    wire [15:0] group_capture;
-    wire [2:0] wr_row [0:15];
-    wire [8:0] wr_word [0:15], rd_word [0:15];
-    wire [3:0] wr_mask [0:15];
-    wire [31:0] wr_data [0:15];
-    generate for (i=0;i<16;i=i+1) begin : group
-        // Each local strobe drives 8 rows instead of one global
-        // capture driving all 3456 bits of the serialization registers.
-        (* dont_touch="yes" *) reg capture_q;
-        always @(posedge clk) capture_q <= rst_n && last_pipe[5];
+    wire [31:0] group_capture, group_step, group_first, group_shift;
+    wire [1:0] wr_row [0:31];
+    wire [8:0] wr_word [0:31], rd_word [0:31];
+    wire [3:0] wr_mask [0:31];
+    wire [31:0] wr_data [0:31];
+    generate for (i=0;i<32;i=i+1) begin : group
+        // Keep the controls local to each group of four rows.
+        // A shared strobe would drive 3456 accumulator or serializer bits.
+        (* dont_touch="yes" *) reg capture_q, add_q, init_q, shift_q;
+        always @(posedge clk) begin
+            capture_q <= rst_n && last_pipe[5];
+            add_q <= rst_n && valid_pipe[4];
+            init_q <= first_pipe[4];
+            if (!rst_n) shift_q <= 0;
+            else if (capture_q) shift_q <= 1;
+            else if (single_row || drain == 127) shift_q <= 0;
+        end
         assign group_capture[i] = capture_q;
-        (* dont_touch="yes" *) reg [2:0] row_q;
+        assign group_step[i] = add_q;
+        assign group_first[i] = init_q;
+        assign group_shift[i] = shift_q;
+        (* dont_touch="yes" *) reg [1:0] row_q;
         (* dont_touch="yes" *) reg [8:0] word_q, read_q;
         (* dont_touch="yes" *) reg [3:0] mask_q;
         (* dont_touch="yes" *) reg [31:0] data_q;
         always @(posedge clk) begin
-            row_q <= load_row[2:0];
-            word_q <= load_word;
+            row_q <= row_in[1:0];
+            word_q <= word_in;
             read_q <= k_word;
-            mask_q <= rst_n && load && load_row[6:3] == i ? load_mask : 0;
-            data_q <= load_data;
+            mask_q <= rst_n && row_in[6:2] == i ? mask_in : 0;
+            data_q <= data_in;
         end
         assign wr_row[i] = row_q;
         assign wr_word[i] = word_q;
@@ -100,12 +131,12 @@ module NpuArray (
         assign wr_data[i] = data_q;
     end endgenerate
     generate for (i=0;i<64;i=i+1) begin : pair
-        localparam G = i/4;
+        localparam G = i/2;
         (* ram_style = "block" *) reg [31:0] even [0:511], odd [0:511];
         reg [31:0] lo,hi;
         wire [8:0] addr = wr_word[G];
         wire [31:0] data = wr_data[G];
-        wire [3:0] en = wr_row[G][2:1] == i[1:0] ? wr_mask[G] : 4'd0;
+        wire [3:0] en = wr_row[G][1] == i[0] ? wr_mask[G] : 4'd0;
         integer byte_idx;
         always @(posedge clk) begin
             for (byte_idx=0;byte_idx<4;byte_idx=byte_idx+1)
@@ -130,7 +161,7 @@ module NpuArray (
                 reg signed [15:0] px, py;
                 always @(posedge clk) begin
                     packed_x <= {y[7],y,16'd0} + {{17{x[7]}},x};
-                    prod <= packed_x * w[j];
+                    prod <= packed_x * broadcast[(i/8)*4+j];
                     px <= prod[15:0];
                     py <= prod[31:16] + {15'b0,prod[15]};
                 end
@@ -143,8 +174,8 @@ module NpuArray (
                 always @(posedge clk) begin
                     sx <= x;
                     sy <= y;
-                    prod_x <= sx * w[j];
-                    prod_y <= sy * w[j];
+                    prod_x <= sx * broadcast[(i/8)*4+j];
+                    prod_y <= sy * broadcast[(i/8)*4+j];
                     px <= prod_x;
                     py <= prod_y;
                 end
@@ -162,10 +193,10 @@ module NpuArray (
                 a <= p[4*j] + p[4*j+1];
                 b <= p[4*j+2] + p[4*j+3];
                 total <= a + b;
-                if (valid_pipe[5])
-                    acc <= (first_pipe[5] ? 27'sd0 : acc) + {{9{total[17]}},total};
+                if (group_step[G])
+                    acc <= (group_first[G] ? 27'sd0 : acc) + {{9{total[17]}},total};
                 if (group_capture[G]) serial <= acc;
-                else if (shifting) serial <= chain[2*i+j+1];
+                else if (group_shift[G]) serial <= chain[2*i+j+1];
             end
         end
     end endgenerate

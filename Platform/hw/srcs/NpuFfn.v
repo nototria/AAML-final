@@ -12,7 +12,7 @@ module NpuFfn (
     input copy, output copy_done,
     output restore, output [6:0] restore_row, output [8:0] restore_word,
 
-    input start, input running, input [31:0] weights,
+    input start, input stream, input running, input [31:0] weights,
     output req, input grant, output [31:0] address, output [7:0] length,
     input read, input [31:0] rdata,
     output [3:0] ram_we, output [11:0] ram_wr, output [31:0] ram_data,
@@ -99,44 +99,45 @@ module NpuFfn (
     assign restore_row = cp3[6:0];
     assign restore_word = {2'd0,cp3[13:7]};
 
-    // A tile comprises eight 16-column panels. Each half of the shared
-    // table holds a full panel even if all 2048 features are active.
-    // Fetch the next panel in parallel with the current dot products.
-    reg [3:0] filled, used;
-    reg fetching;
+    // Stream all 32 panels as a single sequence. Each half of the shared
+    // table holds a full 16-column panel even if all features are active.
+    // Prefetch across output tile boundaries while the array drains.
+    reg [5:0] filled, used;
+    // AXI read responses are ordered. Permit the next panel's requests
+    // to overlap the last responses of its predecessor without ever
+    // reserving a third panel or writing into a bank still being read.
+    reg [5:0] reserved;
     reg [11:0] issued;
     reg [12:0] returned;
     reg [15:0] range_word;
     reg range_valid;
-    wire space = filled == used || filled == used + 1'b1;
-    wire begin_fetch = running && !fetching && filled < 8 && space;
+    wire space = reserved == used || reserved == used + 1'b1;
     wire fill_last = {1'b0,returned} == {count,2'd0} - 14'd1;
-    assign req = fetching && range_valid && issued < runs;
-    assign address = weights + {14'd0,filled[2:0],range_word[15:5],4'd0};
+    assign req = stream && range_valid && reserved < 32 && space && count != 0;
+    assign address = weights + {12'd0,reserved[4:0],range_word[15:5],4'd0};
     assign length = {1'b0,range_word[4:0],2'b11};
     always @(posedge clk) begin
         range_word <= ranges[issued[10:0]];
-        range_valid <= fetching && !grant;
+        range_valid <= stream && !grant;
         if (start || !rst_n) begin
             filled <= 0;
-            fetching <= 0;
-        end else if (begin_fetch) begin
+            reserved <= 0;
             issued <= 0;
             returned <= 0;
-            fetching <= count != 0;
-            if (count == 0) filled <= filled + 1'b1;
-        end else if (fetching) begin
-            if (grant) issued <= issued + 1'b1;
-            if (read) begin
-                returned <= returned + 1'b1;
-                if (fill_last) begin
-                    filled <= filled + 1'b1;
-                    fetching <= 0;
-                end
+        end else if (stream) begin
+            if (grant) begin
+                if (issued == runs-1'b1) begin
+                    reserved <= reserved + 1'b1;
+                    issued <= 0;
+                end else issued <= issued + 1'b1;
+            end
+            if (count == 0) filled <= 32;
+            else if (read) begin
+                returned <= fill_last ? 13'd0 : returned + 1'b1;
+                if (fill_last) filled <= filled + 1'b1;
             end
         end
     end
-
     // Bank by compressed feature modulo four. A read selects one
     // output channel from four parallel 32-bit words.
     assign ram_we = spill ? 4'b1 << count[1:0] :
@@ -149,17 +150,24 @@ module NpuFfn (
     reg [8:0] x;
     reg [6:0] pause;
     wire [9:0] width = count == 0 ? 10'd1 : words;
-    wire go = running && used < filled && pause == 0;
+    // Stop issuing work at each 128th column until the next tile.
+    reg tile_end;
+    wire go = running && !tile_end && used < filled && pause == 0;
     wire finish_word = {1'b0,x} == width-1'b1;
     assign ram_rd = copy ? cursor :
                     {y[3:2],used[0],x[8:0],y[1:0]};
     always @(posedge clk) begin
+        if (!running || start) tile_end <= 0;
+        // The last eight panels are written in 32-column pieces.
+        else if (go && finish_word && (&y || (&used[4:3] && &y[4:0]))) tile_end <= 1;
         if (start) begin
             x <= 0;
             y <= 0;
             used <= 0;
             pause <= 0;
-        end else if (running) begin
+        end else if (!running) begin
+            pause <= 0;
+        end else begin
             if (pause != 0) pause <= pause - 1'b1;
             if (go) begin
                 x <= x + 1'b1;

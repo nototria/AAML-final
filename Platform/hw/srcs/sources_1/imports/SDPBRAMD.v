@@ -43,33 +43,13 @@ module SDPBRAMD #(
         end
     end
 
-    reg [31:0] ram_dout;
     always @(posedge clk) begin
         if (we[0]) ram[waddr][7:0]   <= din[7:0];
         if (we[1]) ram[waddr][15:8]  <= din[15:8];
         if (we[2]) ram[waddr][23:16] <= din[23:16];
         if (we[3]) ram[waddr][31:24] <= din[31:24];
         
-        ram_dout <= ram[raddr]; 
-    end
-
-    reg [3:0] bypass_we;
-    reg [31:0] bypass_din;
-    
-    always @(posedge clk) begin
-        if (waddr == raddr) begin
-            bypass_we <= we;
-            bypass_din <= din;
-        end else begin
-            bypass_we <= 4'b0000;
-        end
-    end
-
-    always @(*) begin
-        dout[7:0]   = bypass_we[0] ? bypass_din[7:0]   : ram_dout[7:0];
-        dout[15:8]  = bypass_we[1] ? bypass_din[15:8]  : ram_dout[15:8];
-        dout[23:16] = bypass_we[2] ? bypass_din[23:16] : ram_dout[23:16];
-        dout[31:24] = bypass_we[3] ? bypass_din[31:24] : ram_dout[31:24];
+        dout <= ram[raddr];
     end
 
 endmodule

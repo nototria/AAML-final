@@ -38,7 +38,9 @@ module NormTerms (
     (* ram_style="block" *) reg [31:0] hi [0:255];
     reg [7:0] addr0, addr1;
     reg write_lo, write_hi;
-    reg [31:0] wd;
+    // Keep the input stage beside each table instead of sharing
+    // one register across all six rescaling memories.
+    (* dont_touch="yes" *) reg [31:0] wd;
     always @(posedge clk) begin
         addr0 <= load ? index[8:1] : keys[7:0];
         addr1 <= keys[15:8];

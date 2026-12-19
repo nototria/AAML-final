@@ -80,6 +80,8 @@ module MEM
     ,output          mem_confirmed_hit_o
 
     // ---- dcache_pro.v -----------------------------------------------------
+    ,input   [ 8:0]  ex_index_i
+    ,output  [ 8:0]  lookup_idx_o
     ,output  [31:0]  dcache_daddr_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
@@ -213,6 +215,13 @@ mmu u_mmu (
     .cdma_valid_i        (cdma_valid_i), .cdma_wr_o           (cdma_wr_o), .cdma_rd_o           (cdma_rd_o),
     .icache_invalidate_o ()
 );
+
+// Both cache paths present the set one cycle before request. For slow
+// accesses the MMU registers lsu_mmu_addr, including each half of a
+// split access. The LSU is idle on direct EX dispatch.
+wire lsu_lookup = lsu_mmu_rd | lsu_mmu_wr | lsu_mmu_dflush |
+                  lsu_mmu_dinvalidate | lsu_mmu_dwriteback;
+assign lookup_idx_o = lsu_lookup ? lsu_mmu_addr[13:5] : ex_index_i;
 
 // The AXI-Lite bridge is driven from the MMU's dcache-facing address/data.
 assign cdma_addr_o = mmu_dcache_addr;

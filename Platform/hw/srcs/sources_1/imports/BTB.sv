@@ -41,10 +41,13 @@ localparam logic [1:0] WEAKLY_TAKEN       = 2'b10;
 localparam logic [1:0] STRONGLY_TAKEN     = 2'b11;
 
 logic                 valid_array  [0:ENTRY_NUM-1];
-logic                 is_jump_array[0:ENTRY_NUM-1];
-logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
-logic [31:0]          target_array [0:ENTRY_NUM-1];
-logic [1:0]           counter_array[0:ENTRY_NUM-1];
+// The valid bits alone determine whether a payload can be used.
+// Keep both asynchronous reads in distributed RAM and leave the
+// unobservable payload untouched through reset.
+(* ram_style="distributed" *) logic                 is_jump_array[0:ENTRY_NUM-1];
+(* ram_style="distributed" *) logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
+(* ram_style="distributed" *) logic [31:0]          target_array [0:ENTRY_NUM-1];
+(* ram_style="distributed" *) logic [1:0]           counter_array[0:ENTRY_NUM-1];
 logic [1:0]           update_counter_d;
 
 wire [INDEX_WIDTH-1:0] lookup_index =
@@ -99,18 +102,22 @@ always_comb begin
     end
 end
 
+wire write_entry = update_en_i && (update_pc_i[1:0] == 2'b00);
 integer entry;
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         for (entry = 0; entry < ENTRY_NUM; entry = entry + 1)
             valid_array[entry] <= 1'b0;
-    end else if (update_en_i && (update_pc_i[1:0] == 2'b00)) begin
-        valid_array[update_index]  <= 1'b1;
+    end else if (write_entry) begin
+        valid_array[update_index] <= 1'b1;
+    end
+end
+
+always_ff @(posedge clk) begin
+    if (write_entry) begin
         is_jump_array[update_index] <= update_is_jump_i;
-        tag_array[update_index]    <= update_tag;
+        tag_array[update_index] <= update_tag;
         target_array[update_index] <= update_target_i;
-        // The value is irrelevant for direct jumps, but initializing it keeps
-        // the entry deterministic if its instruction type later changes.
         counter_array[update_index] <= update_is_jump_i
             ? WEAKLY_NOT_TAKEN : update_counter_d;
     end
