@@ -52,7 +52,7 @@ Each signed byte maps to an unsigned zigzag code, moving small magnitudes to sma
 
 ### Compute and transfers
 
-- `NPU.v` allows up to four outstanding reads for dense transfers and six for compacted projection weights on the 32-bit AXI interface. Each burst carries at most 256 words and stays within a 4 KiB page. Alternating output buffers overlap writeback with computation. The first residual reads token embeddings directly from the table using the current input IDs.
+- `NPU.v` allows up to four outstanding reads for dense transfers and six for compacted projection weights on the 32-bit AXI interface. Each burst carries at most 256 words and stays within a 4 KiB page. Up to four write bursts can be in flight. Alternating output buffers overlap writeback with computation, and the bank stays busy through the final response. The first residual reads token embeddings directly from the table using the current input IDs.
 - `NpuArray.v` broadcasts four centered weights to 128 rows per cycle. For 110 rows, each DSP multiplies a packed pair of raw signed activations by a shared weight. Each individual product fits in 16 signed bits. A negative low product borrows one from the high product, so the unpacker adds that bit back. Fabric multipliers handle the other 18 rows. The 27-bit row sum covers the full depth of 2,048. A shared 32-bit correction adds the bias and input offset times the centered weight sum. Groups of eight activation banks have local read and write address registers. Each completed column drains through the two-stage TFLM rounding and saturation logic.
 - `NpuFfn.v` packs an expansion column into the next free location and advances only when some valid token differs from the zero point. The first 1,536 active columns fit above the input in the activation banks. For denser inputs, the engine temporarily stores the rest in the idle LayerNorm table. Once expansion finishes it moves them to the released input space. No intermediate activation goes to DDR.
 - The projection reads only active weight stripes. A list of contiguous runs combines reads into bursts, and two 16-output panels alternate in the 64 KiB LayerNorm table. Four banks supply four active weights per cycle. An empty list produces the bias alone. If either command fails, software recomputes both layers from the preserved input.
@@ -62,27 +62,33 @@ Each signed byte maps to an unsigned zigzag code, moving small magnitudes to sma
 
 ## Evaluation
 
-The previous release, `20ca547`, passed the five public inputs on an Arty A7-100T in 497.584 ms at 80 MHz. This version retains the 80 MHz target. Its routed timing, FPGA utilization and complete board latency still need verification.
+The Arty A7-100T passed all five public cases and all ten output checks at 80 MHz. Each logit used the provided absolute tolerance of 0.0001.
 
-### Linked firmware with simulated RTL
-
-The same memory model ran both versions of the linked RISC-V firmware against their corresponding RTL. It used a 90% ready or valid probability per randomized channel, ordered read responses and 16–31 cycles of initial response latency. The counts below cover matrix multiplication, normalization, token indexing, attention bounds and softmax. They exclude CPU execution, operand setup, upload and one-time preparation.
-
-| Public input | Previous NPU cycles | New NPU cycles |
+| Public case | Invoke cycles | Time (ms) |
 | --- | ---: | ---: |
-| 0 | 6,975,640 | 5,945,416 |
-| 1 | 6,669,722 | 5,638,597 |
-| 2 | 7,044,318 | 6,015,940 |
-| 3 | 7,276,703 | 6,247,825 |
-| 4 | 7,511,686 | 6,482,069 |
-| **Total** | **35,478,069** | **30,329,847** |
+| 0 | 7,215,634 | 90.195 |
+| 1 | 6,827,019 | 85.338 |
+| 2 | 7,274,130 | 90.927 |
+| 3 | 7,461,541 | 93.269 |
+| 4 | 7,655,125 | 95.689 |
+| **Total** | **36,433,449** | **455.418** |
 
-Simulated NPU cycles fell by 14.51%. Both versions passed all ten output checks and 155 intermediate tensor comparisons. Separately, the accelerator matched both reference logits bit for bit on all five public and 139 generated inputs. Decoder tests covered all 256 tag combinations at all 32 bit offsets, all 256 signed bytes and every possible final padding length. Nine end-to-end tests injected AXI faults and verified software recovery.
+The first run averaged 91.084 ms per input. A second upload passed all five cases in 36,467,806 cycles (455.848 ms). The basic platform menu passed all 32 checks on both runs.
 
-### Memory traffic
+The previous 80 MHz release took 39,806,702 cycles (497.584 ms). The changes reduced the five-input latency by 8.47%. Compared with the specification's software measurement of 263,170,316,212 cycles at 65 MHz, the speedup is 8,890×. All times cover Invoke and exclude upload and one-time preparation.
 
-The 29 eligible matrices fit in 212 tiles without fallback. Per input, compression reduced the data including headers and biases from 14,002,176 to 13,138,376 bytes. The smaller normalization descriptors saved 997,376 bytes and the 17 reused inputs saved 1,088,000 bytes. These three changes saved 14,745,880 bytes over five inputs.
+### Lossless compression and memory traffic
 
-A separate RTL experiment with host software held the other optimizations fixed and changed only the weight format. With 10% randomized stalls, compression saved 1,194,533 NPU cycles over five inputs. On an ideal bus its startup cost added 6,360 cycles. Both runs produced the original outputs.
+For comparison, we kept the bitstream and clock fixed and ran a firmware build that selected the original INT8 weights for all 29 eligible matrices. The control passed all five public cases in 36,408,788 cycles (455.110 ms). The first compressed run took 24,661 cycles (0.308 ms) more than the control. The two compressed runs differed by 0.429 ms. These times include software dispatch and the rest of the model. With one control and two compressed runs we cannot establish a standalone speedup from compression.
 
-Across the five public cases the projection skipped 53,139 inactive feedforward channels out of 81,920. The two attention checks identified 29 uniform heads by the norm bound and 32 more by checking the score tiles, out of 80 dynamic heads. The NPU still read 96,264,072 bytes in total. Even if the 32-bit AXI channel could return one word every cycle, those reads alone would take 300.825 ms at 80 MHz.
+All 212 tiles fit without fallback. Per input, compression reduced reads for the 29 matrices, including biases and headers, from 14,002,176 to 13,138,376 bytes. The smaller normalization descriptors saved 997,376 bytes and reusing 17 inputs saved another 1,088,000 bytes. These three changes saved 14,745,880 bytes across the five cases, including 4,319,000 bytes from compression.
+
+Compression reduces the bytes per weight, but the array still consumes at most four weights per cycle. The 212 dense tiles alone require at least 17,367,040 cycles (217.088 ms) over the five inputs. The decoder can cover some gaps in the incoming stream. When reads already keep the array busy, compression cannot make it issue any faster. In RTL simulation with an ideal bus, the decoder and headers added 6,360 cycles across the five inputs.
+
+The projection skipped 53,139 inactive feedforward channels out of 81,920. The two attention checks identified 29 uniform heads by the norm bound and 32 more by checking the score tiles, out of 80 dynamic heads. RTL traces recorded 96,264,072 bytes of NPU reads. Even if the 32-bit AXI channel returned one word every clock, those reads alone would take 300.825 ms at 80 MHz.
+
+### Implementation and validation
+
+Vivado 2025.1 reported 54,786 LUTs, 56,560 registers, 130.5 BRAM tiles and 239 DSPs for the full routed design. Worst setup, hold and pulse-width slacks were +0.099 ns, +0.008 ns and +0.206 ns. Vivado also reported `TIMING-6` clock relationship and `BD 41-2383` logic port width warnings in the supplied platform. The clock constraints and block design are unchanged.
+
+The accelerator accounts for 25,614 LUTs, 27,612 registers, 43 RAMB36 blocks, 135 RAMB18 blocks and 235 DSPs. The accelerator matched both reference logits bit for bit on five public and 139 generated inputs. Decoder tests covered all 256 tag combinations at every group offset, all 256 signed byte values and every possible final padding length. The linked firmware simulation matched 155 intermediate tensors. Nine end-to-end tests injected AXI errors and verified software recovery.
