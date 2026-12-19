@@ -36,7 +36,6 @@ module icache_plus(
     wire match1 = vld_1 & (tag_i == tag_1);
     wire match0 = vld_0 & (tag_i == tag_0);
     wire hit = (match1 | match0) & sram_ready;
-    assign hit_o = hit;
     
     reg invld_s, flush_s;
     assign flush_status_o = flush_s;
@@ -44,6 +43,9 @@ module icache_plus(
     parameter IDLE = 0, RM = 1, UPDATE = 2, RECOMP = 3;
     reg [1:0] cs;
     
+    // A hit can advance the fetch PC only in IDLE. It then
+    // guarantees readiness independently of a concurrent redirect.
+    assign hit_o = hit && (cs == IDLE);
     assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i);
     
     assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
@@ -59,6 +61,10 @@ module icache_plus(
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
             cpu_inst_o <= 32'h00000013; // NOP
         end else begin
+            // I_bus selects this data only when icache_vld_o is set.
+            // Keep redirects on the valid bit alone, off the word
+            // register enables. The RAM output already selects the word.
+            cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
             case(cs)
                 IDLE : begin
                     vld_i <= 0; i_exception <= 0; fifo_en <= 0;
@@ -69,7 +75,6 @@ module icache_plus(
                         {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
                     end else if(hit && fetch_vld) begin
                         cs <= IDLE; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= {match1, match0}; icache_vld_o <= 1;
-                        cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     end else if(fetch_vld) begin
                         cs <= RM; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= 0; req_rm <= 1; icache_vld_o <= 0;
                     end else begin

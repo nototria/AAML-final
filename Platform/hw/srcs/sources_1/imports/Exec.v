@@ -30,15 +30,10 @@ module Exec(
     // Br and Jump
     ,input wire        is_j_i
     ,input wire        is_br_i
-    // RAS: whether ID's departing instruction had a speculative return
-    // prediction, and what it was -- carried through so EX can compare
-    // against the real ALU-computed target (see Backend_top.v's br_flush)
+    // Check the return prediction using the ID operands.
     ,input wire        ras_predicted_i
     ,input wire [31:0] ras_predicted_pc_i
-    // ID-computed jalr target + whether it was safe to compute (no rs1
-    // hazard) -- see Backend_top.v's id_jalr_target/id_rs1_hazard comment
     ,input wire        jalr_target_valid_i
-    ,input wire [31:0] jalr_target_i
     // ALU
     ,input wire        ALU_sel1_i
     ,input wire        ALU_sel2_i
@@ -98,9 +93,8 @@ module Exec(
     ,output wire        is_j_o
     ,output wire        is_br_o
     ,output wire        ras_predicted_o
-    ,output wire [31:0] ras_predicted_pc_o
     ,output wire        jalr_target_valid_o
-    ,output wire [31:0] jalr_target_o
+    ,output reg  [ 5:0] jalr_error_o
     // ALU
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
@@ -142,7 +136,6 @@ module Exec(
     ,input wire MUL_done_i
     ,input wire DIV_done_i
     ,input wire NPU_done_i
-    //,input wire SYS_done_i
     
     ,output wire EX_done_o
 );
@@ -153,20 +146,19 @@ wire ALU_sel2_o;
 
 
 wire [11:0] csr_addr_o;
-wire is_csr_o;
-wire SYS_done;
 
-// data
+// Pure operands and ALU function bits are ignored in bubbles.
+// Keep the flush on valid bits and side-effect enables.
 PipelineRegister #(.WIDTH( 1)) reg_is_impl   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(is_impl_i),   .data_o(is_impl_o));
 PipelineRegister #(.WIDTH( 1)) reg_pc_valid  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),   .data_o(pc_valid_o));
 PipelineRegister #(.WIDTH(32)) reg_inst      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(inst_i),     .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) reg_pc        (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(pc_i),      .data_o(pc_o));
 PipelineRegister #(.WIDTH(32)) reg_pc_p4     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(pc_p4_i),   .data_o(pc_p4_o));
 
-PipelineRegister #(.WIDTH(32)) reg_rd_data1  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_rd_data1_i), .data_o(reg_rd_data1_o));
-PipelineRegister #(.WIDTH(32)) reg_rd_data2  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_rd_data2_i), .data_o(reg_rd_data2_o));
+PipelineRegister #(.WIDTH(32)) reg_rd_data1  (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(reg_rd_data1_i), .data_o(reg_rd_data1_o));
+PipelineRegister #(.WIDTH(32)) reg_rd_data2  (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(reg_rd_data2_i), .data_o(reg_rd_data2_o));
 
-PipelineRegister #(.WIDTH(32)) reg_imm       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(imm_i),      .data_o(imm_o));
+PipelineRegister #(.WIDTH(32)) reg_imm       (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(imm_i),      .data_o(imm_o));
 PipelineRegister #(.WIDTH(5))  reg_rd        (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rd_i),       .data_o(rd_o));
 PipelineRegister #(.WIDTH(5))  reg_rs1       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rs1_i),      .data_o(rs1_o));
 PipelineRegister #(.WIDTH(5))  reg_rs2       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(rs2_i),      .data_o(rs2_o));
@@ -174,7 +166,7 @@ PipelineRegister #(.WIDTH(5))  reg_rs3       (.clk(clk), .rst_n(rst_n), .clear(c
 
 // control
 PipelineRegister #(.WIDTH(1))  reg_reg_wr_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_wr_en_i), .data_o(reg_wr_en_o));
-PipelineRegister #(.WIDTH(3))  reg_reg_w_sel (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(reg_w_sel_i), .data_o(reg_w_sel_o));
+PipelineRegister #(.WIDTH(3))  reg_reg_w_sel (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(reg_w_sel_i), .data_o(reg_w_sel_o));
 // mem
 PipelineRegister #(.WIDTH(1))  reg_mem_rd_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(mem_rd_en_i), .data_o(mem_rd_en_o));
 PipelineRegister #(.WIDTH(1))  reg_mem_wr_en (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(mem_wr_en_i), .data_o(mem_wr_en_o));
@@ -183,20 +175,40 @@ PipelineRegister #(.WIDTH(4))  reg_mem_ctrl  (.clk(clk), .rst_n(rst_n), .clear(c
 PipelineRegister #(.WIDTH(1))  reg_is_j      (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_j_i), .data_o(is_j_o));
 PipelineRegister #(.WIDTH(1))  reg_is_br     (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_br_i), .data_o(is_br_o));
 PipelineRegister #(.WIDTH(1))  reg_ras_predicted    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ras_predicted_i),    .data_o(ras_predicted_o));
-PipelineRegister #(.WIDTH(32)) reg_ras_predicted_pc (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ras_predicted_pc_i), .data_o(ras_predicted_pc_o));
 PipelineRegister #(.WIDTH(1))  reg_jalr_target_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_valid_i), .data_o(jalr_target_valid_o));
-PipelineRegister #(.WIDTH(32)) reg_jalr_target       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(jalr_target_i),       .data_o(jalr_target_o));
+
+// Check ((A + B) & ~3) == P without a carry chain. A correct bit P[i]
+// implies carry-in A[i] ^ B[i] ^ P[i]. Substituting that value into
+// the full adder gives carry-out majority(A[i], B[i], ~P[i]).
+// Compare adjacent bits independently, seeded by the true carry into
+// bit 2. Bits 0 and 1 of the predicted PC must both be zero.
+wire [31:0] ja = reg_rd_data1_i;
+wire [31:0] jb = imm_i;
+wire [31:0] jp = ras_predicted_pc_i;
+wire jc2 = (ja[1] & jb[1]) | ((ja[1] | jb[1]) & ja[0] & jb[0]);
+wire [31:3] jc = (ja[30:2] & jb[30:2]) |
+                 ((ja[30:2] | jb[30:2]) & ~jp[30:2]);
+(* keep = "true" *) wire [31:2] jalr_mismatch;
+assign jalr_mismatch = ja[31:2] ^ jb[31:2] ^ jp[31:2] ^ {jc, jc2};
+
+// A clear already invalidates ras_predicted_o. Only the final OR
+// of these six groups is needed in EX.
+always @(posedge clk)
+    if (en)
+        jalr_error_o <= {|jp[1:0], |jalr_mismatch[31:26],
+                         |jalr_mismatch[25:20], |jalr_mismatch[19:14],
+                         |jalr_mismatch[13:8], |jalr_mismatch[7:2]};
+
 // ALU
-PipelineRegister #(.WIDTH(1))  reg_ALU_sel2  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_sel2_i), .data_o(ALU_sel2_o));
-PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(ALU_ctrl_i), .data_o(ALU_ctrl_o));
+PipelineRegister #(.WIDTH(1))  reg_ALU_sel2  (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(ALU_sel2_i), .data_o(ALU_sel2_o));
+PipelineRegister #(.WIDTH(4))  reg_ALU_ctrl  (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(ALU_ctrl_i), .data_o(ALU_ctrl_o));
 // cmp
-PipelineRegister #(.WIDTH(3))  reg_cmp_op    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(cmp_op_i), .data_o(cmp_op_o));
+PipelineRegister #(.WIDTH(3))  reg_cmp_op    (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(cmp_op_i), .data_o(cmp_op_o));
 // MUL/DIV
 PipelineRegister #(.WIDTH(1))  reg_is_MUL_DIV (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_MUL_DIV_i), .data_o(is_MUL_DIV_o));
-PipelineRegister #(.WIDTH(3))  reg_MUL_DIV_ctrl (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(MUL_DIV_ctrl_i), .data_o(MUL_DIV_ctrl_o));
+PipelineRegister #(.WIDTH(3))  reg_MUL_DIV_ctrl (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(en),  .data_i(MUL_DIV_ctrl_i), .data_o(MUL_DIV_ctrl_o));
 // csr
 PipelineRegister #(.WIDTH(12)) reg_csr_addr  (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(csr_addr_i), .data_o(csr_addr_o));
-PipelineRegister #(.WIDTH(1))  reg_is_csr    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_csr_i), .data_o(is_csr_o));
 
 // vpu
 PipelineRegister #(.WIDTH(1))  reg_is_npu    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(is_npu_i), .data_o(is_npu_o));
@@ -207,7 +219,7 @@ PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .cle
 
 
 // Forwarding selectors travel with their source operands. A bubble
-// selects the cleared register operands. Multi-cycle operations capture
+// selects unused local operands. Multi-cycle operations capture
 // the selected data once, before MEM and WB can advance again.
 reg [1:0] EX_fwd1_sel, EX_fwd2_sel;
 always @(posedge clk or negedge rst_n) begin
@@ -241,10 +253,6 @@ assign current_fwd_data1 = fwd1_r;
 assign current_fwd_data2 = fwd2_r;
 
 // EX start control
-wire bypass_start;
-wire ALU_start;
-wire Br_start;
-wire SYS_start;
 
 // start logic
 /*
@@ -281,35 +289,32 @@ assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
 assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
-// Select the local operands in ID. For a PC or immediate, force
-// the local input of the forwarding mux. Only one 3-way mux remains
-// between the EX registers and each ALU operand.
+// The WB bypass selected by decode already has its value in MEM.
+// A consumer of a pending load waits in ID. Capture that bypass
+// alongside the local operands, leaving just the live EX bypass
+// before the adder and barrel shifter.
 reg [31:0] local_a, local_b;
-reg [1:0] src_a, src_b;
+reg alu_mem_a, alu_mem_b;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         local_a <= 0;
         local_b <= 0;
-        src_a <= 2'd1;
-        src_b <= 2'd1;
+        alu_mem_a <= 0;
+        alu_mem_b <= 0;
     end else if (en) begin
-        local_a <= clear ? 0 : ALU_sel1_i ? reg_rd_data1_i : pc_i;
-        local_b <= clear ? 0 : ALU_sel2_i ? imm_i : reg_rd_data2_i;
-        src_a <= clear || !ALU_sel1_i ? 2'd1 : fwd1_sel_i;
-        src_b <= clear ||  ALU_sel2_i ? 2'd1 : fwd2_sel_i;
+        local_a <= !ALU_sel1_i ? pc_i :
+                   fwd1_sel_i == 2'd0 ? MEM_fwd_data_i : reg_rd_data1_i;
+        local_b <= ALU_sel2_i ? imm_i :
+                   fwd2_sel_i == 2'd0 ? MEM_fwd_data_i : reg_rd_data2_i;
+        alu_mem_a <= ALU_sel1_i && fwd1_sel_i == 2'd2;
+        alu_mem_b <= !ALU_sel2_i && fwd2_sel_i == 2'd2;
     end
 end
-wire [31:0] ALU_src1 = src_a == 2'd0 ? wb_data_i :
-                       src_a == 2'd2 ? MEM_fwd_data_i : local_a;
-wire [31:0] ALU_src2 = src_b == 2'd0 ? wb_data_i :
-                       src_b == 2'd2 ? MEM_fwd_data_i : local_b;
+wire [31:0] ALU_src1 = alu_mem_a ? MEM_fwd_data_i : local_a;
+wire [31:0] ALU_src2 = alu_mem_b ? MEM_fwd_data_i : local_b;
 // Branches and JAL select PC. JALR selects the forwarded register.
 assign target_sum_o = ALU_src1 + imm_o;
 
-assign bypass_start = EX_start_o && (|bypass_sel_o);
-assign ALU_start = EX_start_o && (|ALU_ctrl_o);
-assign Br_start  = EX_start_o && (is_br_o || is_j_o);
-assign SYS_start = EX_start_o && is_csr_o;
 assign MUL_DIV_start_o = EX_start_o && is_MUL_DIV_o;
 assign NPU_start_o = EX_start_o && is_npu_o;
 // Memory operations complete EX on their first cycle. Register the
@@ -390,7 +395,6 @@ assign mem_mask_o    = mem_mask_r;
 assign mem_data_wr_o = mem_data_wr_r;
 
 // ALU =========================
-wire ALU_done;
 ALU_top m_ALU(
     .ALU_ctrl(ALU_ctrl_o),
     .a(ALU_src1),
@@ -399,20 +403,16 @@ ALU_top m_ALU(
     
     .out(ALU_o)
 );
-assign ALU_done = ALU_start;
 
 // BypassUnit ==================
-wire bypass_done;
 BypassUnit m_BypassUnit(
     .bypass_sel(bypass_sel_o),
     .imm(imm_o),
     .reg_data1(reg_fwd_data1_o),
     .result_o(bypass_o)
 );
-assign bypass_done = bypass_start;
 
 // Branch Unit =================
-wire Br_done;
 // A WB bypass selected in ID always comes from MEM_result. An
 // instruction that consumes a pending load has to wait in ID. Fold
 // this bypass into the branch registers so the comparison only
@@ -425,22 +425,38 @@ always @(posedge clk) begin
     branch_src2 <= (fwd2_sel_i == 2'd0) ? MEM_fwd_data_i : reg_rd_data2_i;
 end
 
-// MUL/DIV also samples only on launch, before operand hold.
-assign launch_a_o = EX_fwd1_sel[1] ? MEM_fwd_data_i : branch_src1;
-assign launch_b_o = EX_fwd2_sel[1] ? MEM_fwd_data_i : branch_src2;
+// The first EX cycle always follows a capture in ID. These local
+// selector copies only drive the comparators and the launch ports.
+// Do not route the pipeline clear or stall across their inputs.
+(* max_fanout = 12 *) reg take_mem_a, take_mem_b;
+always @(posedge clk) begin
+    take_mem_a <= fwd1_sel_i[1];
+    take_mem_b <= fwd2_sel_i[1];
+end
+wire [31:0] compare_a = take_mem_a ? MEM_fwd_data_i : branch_src1;
+wire [31:0] compare_b = take_mem_b ? MEM_fwd_data_i : branch_src2;
+
+// Keep a separate pair of selectors for MUL and DIV so routing to
+// the CPU's DSPs does not load the branch comparator inputs.
+(* keep = "true" *) reg use_mul_mem_a, use_mul_mem_b;
+always @(posedge clk) begin
+    use_mul_mem_a <= is_MUL_DIV_i && fwd1_sel_i[1];
+    use_mul_mem_b <= is_MUL_DIV_i && fwd2_sel_i[1];
+end
+assign launch_a_o = use_mul_mem_a ? MEM_fwd_data_i : branch_src1;
+assign launch_b_o = use_mul_mem_b ? MEM_fwd_data_i : branch_src2;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
     // Branches resolve on the first EX cycle, before any operand hold.
-    .reg_rd_data1(launch_a_o),
-    .reg_rd_data2(launch_b_o),
+    .reg_rd_data1(compare_a),
+    .reg_rd_data2(compare_b),
 
     .equal_o(br_equal_o),
     .less_o(br_less_o),
     .br_taken(br_taken_o)
 );
-assign Br_done = Br_start;
 
 // CSR =========================
 CSR m_CSR(
@@ -450,33 +466,18 @@ CSR m_CSR(
     .csr_rd_data_o(csr_rd_data_o)
 );
 
-assign SYS_done = SYS_start;
 
-// EX done logic
-//
-// Memory is dispatch-and-forget again: mem_req_o itself (the EX_start_o pulse
-// for a load/store/CBO/fence.i, already qualified by mem_op_in) is what
-// retires the instruction out of EX, not a completion strobe. EX no longer
-// knows or cares when the access actually finishes -- MEM.v owns that, using
-// the request register it already latches off this same mem_req_o pulse.
-// This brings the load-use hazard back (a dependent instruction can enter EX
-// before the load's data exists), so something downstream of EX -- MEM.v's
-// own busy/admission tracking plus a stall into EX -- has to interlock it;
-// EX itself has no completion signal left to interlock on.
-//
-// MUL/DIV are unaffected by this: both still hold EX until their own
-// completion strobe, same as before.
-//
-// Each completion strobe is qualified by the instruction actually in EX. The
-// units' done pulses are one cycle wide and are not otherwise tied to who owns
-// them, so an unqualified strobe could retire an unrelated instruction that
-// happened to be sitting in EX.
-wire MUL_done_w = MUL_done_i && is_MUL_DIV_o && ~MUL_DIV_ctrl_o[2];
-wire DIV_done_w = DIV_done_i && is_MUL_DIV_o &&  MUL_DIV_ctrl_o[2];
-
-assign EX_done_o = (!pc_valid_o) | (!is_impl_o) |
-    ALU_done | Br_done | mem_req_o | MUL_done_w |
-    SYS_done | bypass_done | DIV_done_w |
-    NPU_done_i;
+// Only a valid MUL, DIV or NPU operation can wait in EX. Decode
+// that condition before the high-fanout stage enable. Loads, stores
+// and fences depart on dispatch while MEM tracks their completion.
+wire wait_for_result;
+PipelineRegister #(.WIDTH(1)) reg_wait_for_result(
+    .clk(clk), .rst_n(rst_n), .en(en), .clear(clear),
+    .data_i(pc_valid_i && (is_MUL_DIV_i || is_npu_i)),
+    .data_o(wait_for_result)
+);
+wire arithmetic_done = is_MUL_DIV_o &&
+    (MUL_DIV_ctrl_o[2] ? DIV_done_i : MUL_done_i);
+assign EX_done_o = !wait_for_result || arithmetic_done || NPU_done_i;
 
 endmodule

@@ -212,7 +212,9 @@ module NpuRequant (
     output out_valid, output reg [7:0] value
 );
     reg [6:0] pipe;
-    reg signed [63:0] product, product_q;
+    // Move the secondary product stage to the multiplier inputs.
+    reg signed [31:0] acc_q, multiplier_q;
+    reg signed [63:0] product;
     reg signed [31:0] high;
     reg signed [32:0] scaled;
     reg signed [32:0] rounded, translated;
@@ -223,9 +225,10 @@ module NpuRequant (
     assign out_valid = pipe[6];
     always @(posedge clk) begin
         pipe <= rst_n ? {pipe[5:0], valid} : 0;
-        product <= acc * multiplier;
-        product_q <= product;
-        high <= product_q[62:31] + {31'd0, product_q[30]};
+        acc_q <= acc;
+        multiplier_q <= multiplier;
+        product <= acc_q * multiplier_q;
+        high <= product[62:31] + {31'd0, product[30]};
         rounded <= high + half - ((shift != 0 && high[31]) ? 33'sd1 : 33'sd0);
         scaled <= rounded >>> shift;
         translated <= scaled + wide_offset;

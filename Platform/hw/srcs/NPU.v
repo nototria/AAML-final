@@ -165,6 +165,9 @@ module NPU (
     reg rd_go;
     reg [31:0] rd_base;
     reg [16:0] rd_words, rd_left, rd_index;
+    // Track the final beat alongside the count. The decompressor
+    // and RREADY logic can then test a single registered flag.
+    reg rd_empty;
     // The fixed-ID AXI read channel returns bursts in order. Keep up
     // to four outstanding to cover the DDR latency at page boundaries.
     reg [16:0] unissued;
@@ -180,6 +183,7 @@ module NPU (
         if (!rst_n) begin
             M_AXI_ARVALID <= 0;
             rd_left <= 0;
+            rd_empty <= 1;
             inflight <= 0;
             unissued <= 0;
         end else if (panel_stream) begin
@@ -195,6 +199,7 @@ module NPU (
             M_AXI_ARVALID <= 1;
             unissued <= rd_words;
             rd_left <= rd_words;
+            rd_empty <= rd_words == 0;
             rd_index <= state == NORM_PARAMS ? norm_offset : 17'd0;
         end else begin
             if (read_req) begin
@@ -207,6 +212,7 @@ module NPU (
             if (read_beat) begin
                 rd_index <= rd_index + 1'b1;
                 rd_left <= rd_left - 1'b1;
+                rd_empty <= rd_left == 1;
             end
         end
     end
@@ -221,12 +227,15 @@ module NPU (
     wire decoding = compressed && state == MAC && !rd_go;
     NpuInflate inflate_i (
         .clk(clk), .active(decoding), .read(decoding && read_beat),
-        .data(M_AXI_RDATA), .ended(rd_left == 0), .ready(zip_ready),
+        .data(M_AXI_RDATA), .ended(rd_empty), .ready(zip_ready),
         .valid(zip_valid), .weights(zip_weight), .error(zip_error)
     );
     reg [8:0] k_word;
-    reg [6:0] col, gap;
-    assign M_AXI_RREADY = panel_stream || (rd_left != 0) && (state != MAC || (compressed ? zip_ready : gap == 0)) &&
+    reg [6:0] col;
+    // Count from the column width to 128. The high bit alone tells
+    // RREADY that the previous column has drained.
+    reg [7:0] gap;
+    assign M_AXI_RREADY = panel_stream || (!rd_empty) && (state != MAC || (compressed ? zip_ready : gap[7])) &&
                           (state != SCORES || score_ready);
     wire step = state == MAC && (compressed ? zip_valid : read_beat);
     wire first_k = k_word == 0;
@@ -247,16 +256,17 @@ module NPU (
         if (state == START_MAC) begin
             k_word <= 0;
             col <= 0;
-            gap <= 0;
+            gap <= 8'd128;
         end else if (state == SUM_V) begin
             col <= col + 1'b1;
         end else if (state == MAC) begin
-            if (gap != 0) gap <= gap - 1'b1;
+            if (!gap[7]) gap <= gap + 1'b1;
             if (step) begin
                 k_word <= last_k ? 0 : k_word + 1'b1;
                 if (last_k) begin
                     col <= col + 1'b1;
-                    if (depth < 512 && rows != 1) gap <= 7'd0 - depth[8:2];
+                    if (depth < 512 && rows != 1)
+                        gap <= {depth[8:2] == 0, depth[8:2]};
                 end
             end
         end
@@ -709,7 +719,7 @@ module NPU (
                 state <= WAIT_TILE;
             // A corrupted stream may end early. Drain every remaining
             // read response before starting another read or returning.
-            WAIT_TILE: if (rd_left != 0) state <= WAIT_TILE;
+            WAIT_TILE: if (!rd_empty) state <= WAIT_TILE;
             else if (expanding) begin
                 state <= cols_left > 128 ? NEXT_TILE : FINISH;
             end else if (!wr_busy) begin

@@ -29,11 +29,13 @@ module dcache_pro(
     input [31:0]cpu_data_i,
     input [8:0] ex_index_i,
     input [17:0] mem_tag_i,
+    input [17:0] mmu_tag_i,
+    input direct_i,
     output fast_hit_o,
     input [3:0]mask_i,
     input cpu_req_wr,
     input cpu_req_rd,
-	output reg [31:0]cpu_data_o,
+	output wire [31:0] cpu_data_o,
     output dcache_rdy_o,
 	output reg dcache_data_vld_o,
 	output reg [1:0]d_exception,
@@ -126,14 +128,30 @@ module dcache_pro(
     // compare the tag without a combinational RAM read on its write enables.
     // Port B serves refills, evictions and fence.i. Its registered tag
     // arrives alongside the indexed data in WM and CL_WM.
+    // MEM selects the EX/MEM address for direct accesses and the MMU
+    // address otherwise. Compare both tags in parallel, then select
+    // the match bit so the path from direct_i skips the comparator.
     wire [1:0] fast_match;
+    (* keep = "true" *) wire [1:0] mmu_match;
+    assign lookup_match = direct_i ? fast_match : mmu_match;
     assign fast_hit_o = |fast_match;
+    // Commit the valid bit one cycle after the tag, so a comparison
+    // never drives a distributed-RAM write enable in the same cycle.
+    // The arrays survive reset, so a queued update must commit too.
+    reg [8:0] valid_index_q;
+    reg [1:0] valid_we_q = 2'b00;
+    always @(posedge clk) begin
+        valid_index_q <= cache_idx_i;
+        valid_we_q <= wr_vld;
+    end
     genvar way;
     generate for (way = 0; way < 2; way = way + 1) begin : admission
         (* ram_style = "distributed" *) reg [17:0] tags [0:511];
         (* ram_style = "distributed" *) reg valid [0:511];
         reg [17:0] tag_q, line_tag_q, write_tag_q;
         reg valid_q, write_valid_q, bypass_q;
+        reg committing_q, commit_value_q;
+        wire lookup_valid = committing_q ? commit_value_q : valid_q;
         integer i;
         initial begin
             for (i = 0; i < 512; i = i + 1)
@@ -144,10 +162,13 @@ module dcache_pro(
                 tags[cache_idx_i] <= cache_tag_i;
             line_tag_q <= tags[cache_idx_i];
             tag_q <= tags[ex_index_i];
-            if (wr_vld[way])
-                valid[cache_idx_i] <= vld_i;
+            if (valid_we_q[way])
+                valid[valid_index_q] <= write_valid_q;
             valid_q <= valid[ex_index_i];
-            // Explicit forwarding covers both refill and invalidation.
+            // The committing write needs only valid-bit forwarding.
+            // A newer update to the same set forwards both fields.
+            committing_q <= valid_we_q[way] && valid_index_q == ex_index_i;
+            commit_value_q <= write_valid_q;
             bypass_q <= wr_vld[way] && cache_idx_i == ex_index_i;
             write_tag_q <= cache_tag_i;
             write_valid_q <= vld_i;
@@ -155,10 +176,10 @@ module dcache_pro(
         assign line_tag[way] = line_tag_q;
         assign fast_match[way] = bypass_q ?
             (write_valid_q && write_tag_q == mem_tag_i) :
-            (valid_q && tag_q == mem_tag_i);
-        assign lookup_match[way] = bypass_q ?
-            (write_valid_q && write_tag_q == tag_i) :
-            (valid_q && tag_q == tag_i);
+            (lookup_valid && tag_q == mem_tag_i);
+        assign mmu_match[way] = bypass_q ?
+            (write_valid_q && write_tag_q == mmu_tag_i) :
+            (lookup_valid && tag_q == mmu_tag_i);
     end endgenerate
 
     // FSM parameter //
@@ -426,41 +447,64 @@ module dcache_pro(
 	end
 	
 	
-	// WM/RM setting
-	always@(*)begin
-       rm_vld = 0;
-       wm_vld = 0;
-       wm_data = 0;
-       mem_addr = 0;
-	   if(cs == WM)begin
-	       wm_vld = 1;
-			if(hold_flush | hold_wb)begin
-			   wm_data = hold_match1 ? mem_data_o1 : mem_data_o0;
-			   mem_addr = {hold_match1 ? line_tag[1] : line_tag[0], hold_idx_i,5'd0};
-			end
-			else begin
-			   wm_data = victim ? mem_data_o1 : mem_data_o0;
-			   mem_addr = {victim ? line_tag[1] : line_tag[0], hold_idx_i,5'd0};
-			end
-	   end
-	   else if(cs == CL_WM)begin
-	       wm_vld = 1;
-	       wm_data = walk_way ? mem_data_o1 : mem_data_o0;
-	       mem_addr = {walk_tag, walk_idx, 5'd0};
-	   end
-	   else if(cs == RM)begin
-	       rm_vld = 1;
-	       mem_addr = {hold_tag_i,hold_idx_i,5'd0};
-	   end
+    // A store updates metadata immediately. Commit its bytes one edge
+    // later, leaving only registered store controls on the BRAM enables.
+    // A refill cannot compete: RMEND is entered only from RM or RMEND,
+    // neither of which issues stores. As with the tag and dirty arrays,
+    // the pending write survives a reset and commits on the next edge.
+    reg [1:0] post_way = 2'b00;
+    reg [8:0] post_index;
+    reg [2:0] post_word;
+    reg [3:0] post_mask;
+    reg [31:0] post_data;
+    wire [8:0] write_index = (cs == RMEND) ? hold_idx_i : post_index;
+    always @(posedge clk) begin
+        post_way <= cpu_wr;
+        post_index <= cache_idx_i;
+        post_word <= cache_ofs_i;
+        post_mask <= cache_mask;
+        post_data <= cache_cpu_data_i;
+    end
+
+    // READ_FIRST returns the old bytes on a simultaneous read and write.
+    // Capture the correction with the RAM output, including on the cycle
+    // that starts an eviction, a flush or a fence.i writeback.
+    wire [1:0] collision = post_way & {2{post_index == cache_idx_i}};
+    reg [1:0] collision_q;
+    reg [31:0] line_mask_q, forward_data_q;
+    always @(posedge clk) begin
+        collision_q <= collision;
+        line_mask_q <= {28'd0,post_mask} << {post_word,2'b00};
+        forward_data_q <= post_data;
+    end
+
+    wire writeback_way = (cs == CL_WM) ? walk_way :
+                         (hold_flush || hold_wb) ? hold_match1 : victim;
+    wire [255:0] raw_line = writeback_way ? mem_data_o1 : mem_data_o0;
+    integer offset;
+    always @(*) begin
+        rm_vld = (cs == RM);
+        wm_vld = (cs == WM) || (cs == CL_WM);
+        mem_addr = 0;
+        wm_data = 0;
+        if (wm_vld) begin
+            mem_addr = {line_tag[writeback_way], hold_idx_i, 5'd0};
+            wm_data = raw_line;
+            for (offset = 0; offset < 32; offset = offset + 1)
+                if (collision_q[writeback_way] && line_mask_q[offset])
+                    wm_data[offset*8 +: 8] = forward_data_q[(offset%4)*8 +: 8];
+        end else if (rm_vld) begin
+            mem_addr = {hold_tag_i, hold_idx_i, 5'd0};
+        end
     end
 
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // Select one word per byte at the BRAM read edge. For a partial
-    // store, only written lanes bypass from the request register. A DMA
-    // writeback always follows a read-only cycle, so the full-line port
-    // needs no forwarding. A fill is read back in RECOMP.
+    // Select the newest byte at the RAM edge. The current store takes
+    // precedence over one committing to the same word. Unchanged lanes
+    // still come straight from the selected BRAM. A fill is replayed in
+    // RECOMP after the new line has landed.
     // A flush that completes immediately never returns a valid way.
     // A dirty flush waits for WMEND, as does a dirty writeback.
     wire selected_way = (cs == RECOMP) ? victim :
@@ -470,23 +514,39 @@ module dcache_pro(
     wire [15:0] selected_bank = 16'h1 << {selected_way,selected_word};
     wire [3:0] store_lanes = {4{|cpu_wr}} & cache_mask;
     wire [511:0] bank_data = {mem_data_o1,mem_data_o0};
-    reg [3:0] store_q;
+    wire [7:0] committing_word = 8'h1 << post_word;
+    wire [15:0] committing_bank = {committing_word & {8{collision[1]}},
+                                  committing_word & {8{collision[0]}}};
+    wire forward_word = collision[selected_way] && post_word == selected_word;
+    reg [3:0] store_q, forward_q;
     reg [15:0] read_q [0:3];
-    integer lane, src;
+    integer lane;
     always @(posedge clk) begin
         store_q <= store_lanes;
+        forward_q <= {4{forward_word}} & post_mask & ~store_lanes;
         for (lane = 0; lane < 4; lane = lane + 1)
-            read_q[lane] <= store_lanes[lane] ? 16'd0 : selected_bank;
+            read_q[lane] <= store_lanes[lane] ? 16'd0 :
+                selected_bank & ~(committing_bank & {16{post_mask[lane]}});
     end
-    integer b;
-    always @(*) begin
-        for (b = 0; b < 4; b = b + 1) begin
-            cpu_data_o[8*b +: 8] = {8{store_q[b]}} & hold_data_i[8*b +: 8];
-            for (src = 0; src < 16; src = src + 1)
-                cpu_data_o[8*b +: 8] = cpu_data_o[8*b +: 8] |
-                    ({8{read_q[b][src]}} & bank_data[32*src + 8*b +: 8]);
+    // Six LUTs can each mask and combine three of the 18 sources.
+    // One final OR leaves two LUT levels from BRAM to the load unit.
+    wire [575:0] sources = {hold_data_i, forward_data_q, bank_data};
+    genvar bit_idx, group;
+    generate
+        for (bit_idx = 0; bit_idx < 32; bit_idx = bit_idx + 1) begin : load_bit
+            localparam BYTE_IDX = bit_idx / 8;
+            wire [17:0] select = {store_q[BYTE_IDX], forward_q[BYTE_IDX], read_q[BYTE_IDX]};
+            (* keep = "true" *) wire [5:0] partial;
+            for (group = 0; group < 6; group = group + 1) begin : combine
+                localparam FIRST = 3 * group;
+                assign partial[group] =
+                    (select[FIRST]     & sources[32*FIRST + bit_idx]) |
+                    (select[FIRST + 1] & sources[32*(FIRST + 1) + bit_idx]) |
+                    (select[FIRST + 2] & sources[32*(FIRST + 2) + bit_idx]);
+            end
+            assign cpu_data_o[bit_idx] = |partial;
         end
-    end
+    endgenerate
 
     always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)
@@ -502,16 +562,14 @@ module dcache_pro(
 	
     way_32Bx512 way0(
         .clk(clk),
-        .cpu_wr(cpu_wr[0]),
+        .cpu_wr(post_way[0]),
         .mem_wr(mem_wr[0]),
-		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
-		.vld_i(vld_i),
 		.dty_i(dty_i),
-        .mask(cache_mask),
-        .index(cache_idx_i),
-        .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
+        .mask(post_mask),
+        .index(cache_idx_i), .write_index(write_index),
+        .word_offset(post_word),
+        .cpu_data_i(post_data),
         .mem_data_i(cache_mem_data_i),
         .mem_data_o(mem_data_o0),
         .lookup_index(idx_i), .scan_index(walk_idx),
@@ -521,16 +579,14 @@ module dcache_pro(
     
     way_32Bx512 way1(
         .clk(clk),
-        .cpu_wr(cpu_wr[1]),
+        .cpu_wr(post_way[1]),
         .mem_wr(mem_wr[1]),
-		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),
-		.vld_i(vld_i),
 		.dty_i(dty_i),
-        .mask(cache_mask),
-        .index(cache_idx_i),
-        .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
+        .mask(post_mask),
+        .index(cache_idx_i), .write_index(write_index),
+        .word_offset(post_word),
+        .cpu_data_i(post_data),
         .mem_data_i(cache_mem_data_i),
         .mem_data_o(mem_data_o1),
         .lookup_index(idx_i), .scan_index(walk_idx),

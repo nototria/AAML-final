@@ -63,14 +63,23 @@ wire update_entry_matches = valid_array[update_index] &&
                             (tag_array[update_index] == update_tag) &&
                             !is_jump_array[update_index];
 
+// Commit the counter one cycle behind the tag and target. Forward the
+// pending value by index for both fetch and a consecutive update.
+logic pending_valid;
+logic [INDEX_WIDTH-1:0] pending_index;
+logic [1:0] pending_counter;
+wire lookup_taken = pending_valid && pending_index == lookup_index
+                  ? pending_counter[1] : counter_array[lookup_index][1];
+wire [1:0] update_counter = pending_valid && pending_index == update_index
+                          ? pending_counter : counter_array[update_index];
+
 always_comb begin
     lookup_hit_o    = valid_array[lookup_index] &&
                       (tag_array[lookup_index] == lookup_tag) &&
                       (lookup_pc_i[1:0] == 2'b00);
     lookup_is_jump_o = lookup_hit_o && is_jump_array[lookup_index];
     lookup_predict_taken_o = lookup_hit_o &&
-                             (is_jump_array[lookup_index] ||
-                              counter_array[lookup_index][1]);
+                             (is_jump_array[lookup_index] || lookup_taken);
     lookup_target_o = lookup_hit_o ? target_array[lookup_index] : 32'b0;
 end
 
@@ -82,7 +91,7 @@ always_comb begin
         update_counter_d = update_taken_i ? WEAKLY_TAKEN
                                           : STRONGLY_NOT_TAKEN;
     end else begin
-        case (counter_array[update_index])
+        case (update_counter)
             STRONGLY_NOT_TAKEN:
                 update_counter_d = update_taken_i ? WEAKLY_NOT_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
@@ -113,12 +122,20 @@ always_ff @(posedge clk or negedge rst_n) begin
     end
 end
 
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) pending_valid <= 1'b0;
+    else pending_valid <= write_entry;
+end
+
 always_ff @(posedge clk) begin
+    if (pending_valid)
+        counter_array[pending_index] <= pending_counter;
     if (write_entry) begin
         is_jump_array[update_index] <= update_is_jump_i;
         tag_array[update_index] <= update_tag;
         target_array[update_index] <= update_target_i;
-        counter_array[update_index] <= update_is_jump_i
+        pending_index <= update_index;
+        pending_counter <= update_is_jump_i
             ? WEAKLY_NOT_TAKEN : update_counter_d;
     end
 end

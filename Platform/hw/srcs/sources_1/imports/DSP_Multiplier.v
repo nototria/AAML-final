@@ -29,32 +29,38 @@ module DSP_Multiplier (
     wire signed [32:0] a = {unsigned_a ? 1'b0 : multiplicand[31], multiplicand};
     wire signed [32:0] b = {unsigned_b ? 1'b0 : multiplier[31],   multiplier};
 
-    // dsp_p IS the EX/MEM pipeline register for multiplies.
-    //
-    // The multiply array now sits in the EX cycle, between the forwarding
-    // muxes and this register, instead of after it. That is what lets Exec.v
-    // report done at start: the product is guaranteed to be in dsp_p on the
-    // next cycle, where Backend_top.v's MEM slot picks it up. Vivado absorbs
-    // this into the DSP48's own P register, so it costs no fabric flops.
-    (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
-    reg high;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            dsp_p    <= 66'sd0;
-            high     <= 1'b0;
-            MUL_done <= 1'b0;
-        end else if (start) begin
-            dsp_p    <= a * b;
-            high     <= (MUL_DIV_ctrl != MUL);
-            MUL_done <= 1'b1;
-        end else begin
-            MUL_done <= 1'b0;
+    // Capture both forwarded operands before the DSP cascade. Only the
+    // pending bit needs a reset at dispatch. Keeping async resets off the
+    // operands lets synthesis use the DSP input registers.
+    reg signed [32:0] a_q, b_q;
+    reg high_q, pending;
+    always @(posedge clk) begin
+        if (start) begin
+            a_q <= a;
+            b_q <= b;
+            high_q <= (MUL_DIV_ctrl != MUL);
         end
     end
 
-    // Stays readable until the next start, which Backend_top.v's admission
-    // check cannot let happen while this result is still in the MEM slot.
-    assign MUL_out = high ? dsp_p[63:32] : dsp_p[31:0];
+    (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
+    reg high;
 
+    // Retain the last completed result while a new request is pending.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pending  <= 1'b0;
+            dsp_p    <= 66'sd0;
+            high     <= 1'b0;
+            MUL_done <= 1'b0;
+        end else begin
+            pending  <= start;
+            MUL_done <= pending;
+            if (pending) begin
+                dsp_p <= a_q * b_q;
+                high  <= high_q;
+            end
+        end
+    end
+
+    assign MUL_out = high ? dsp_p[63:32] : dsp_p[31:0];
 endmodule

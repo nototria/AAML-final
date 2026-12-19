@@ -22,7 +22,10 @@ module Fetch_ctrl(
 );
     reg [31:0] pc_reg;
 
-    wire normal_advance = ibus_hit_i && ibus_ready_i && !ibuf_almost_full_i;
+    // The ROM is always ready and the I-cache reports only idle
+    // hits. Keep the flush-dependent bus handshake out of PC enable.
+    (* keep = "true" *) wire normal_advance;
+    assign normal_advance = ibus_hit_i && !ibuf_almost_full_i;
     wire pc_en = redirect_valid_i || normal_advance;
 
     always @(posedge clk or negedge rst_n) begin

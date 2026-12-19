@@ -75,26 +75,31 @@ module NpuFfn (
     reg [3:0] copy_valid;
     reg [13:0] cp0, cp1, cp2, cp3;
     wire [9:0] words = count[11:2] + {9'b0,|count[1:0]};
-    wire [9:0] spill_words = words > 384 ? words - 10'd384 : 0;
-    wire [14:0] end_copy = {spill_words[7:0],7'b0};
-    wire copy_next = copy && {1'b0,cursor} < end_copy;
+    // Spill storage starts at channel 1536. Its seven-bit word
+    // index wraps to zero there and ends at 127 for a full list.
+    wire has_spill = count > 12'd1536;
+    wire [11:0] last_channel = count - 12'd1;
+    wire [6:0] last_spill = last_channel[8:2];
+    // The expansion is complete before copy starts. Stop at the
+    // final occupied word, then drain the four response stages.
     reg copied;
+    wire copy_next = copy && has_spill && !copied;
     always @(posedge clk) begin
         if (!copy || !rst_n) begin
             cursor <= 0;
             copied <= 0;
         end else if (copy_next) begin
             cursor <= cursor + (single_row ? 14'd128 : 14'd1);
-            if (cursor[13:7] == end_copy[13:7]-1'b1 && (single_row || &cursor[6:0]))
+            if (cursor[13:7] == last_spill && (single_row || &cursor[6:0]))
                 copied <= 1;
         end
         cp0 <= cursor;
         cp1 <= cp0;
         cp2 <= cp1;
         cp3 <= cp2;
-        copy_valid <= rst_n ? {copy_valid[2:0],copy_next && !copied} : 0;
+        copy_valid <= rst_n ? {copy_valid[2:0],copy_next} : 0;
     end
-    assign copy_done = (!copy_next || copied) && copy_valid == 0;
+    assign copy_done = !copy_next && copy_valid == 0;
     assign restore = copy_valid[3];
     assign restore_row = cp3[6:0];
     assign restore_word = {2'd0,cp3[13:7]};
@@ -149,11 +154,22 @@ module NpuFfn (
     reg [6:0] y;
     reg [8:0] x;
     reg [6:0] pause;
+    // The active count is constant during the projection. Set the
+    // last word and row spacing once so each column only needs an
+    // equality test. Empty panels still issue one all-zero word.
     wire [9:0] width = count == 0 ? 10'd1 : words;
+    reg [8:0] last_word;
+    reg [6:0] row_gap;
+    always @(posedge clk) begin
+        if (start) begin
+            last_word <= width[8:0] - 1'b1;
+            row_gap <= (single_row || width >= 128) ? 7'd0 : 7'd0 - width[6:0];
+        end
+    end
     // Stop issuing work at each 128th column until the next tile.
     reg tile_end;
     wire go = running && !tile_end && used < filled && pause == 0;
-    wire finish_word = {1'b0,x} == width-1'b1;
+    wire finish_word = x == last_word;
     assign ram_rd = copy ? cursor :
                     {y[3:2],used[0],x[8:0],y[1:0]};
     always @(posedge clk) begin
@@ -175,7 +191,7 @@ module NpuFfn (
                     x <= 0;
                     y <= y + 1'b1;
                     if (&y[3:0]) used <= used + 1'b1;
-                    if (!single_row && width < 128) pause <= 7'd0 - width[6:0];
+                    pause <= row_gap;
                 end
             end
         end

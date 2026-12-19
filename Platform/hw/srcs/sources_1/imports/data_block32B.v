@@ -25,7 +25,7 @@ module data_block32B(
     input cpu_wr,
     input mem_wr,
     input [3:0]mask,
-    input [8:0]index,
+    input [8:0]index, write_index,
     input [2:0]word_offset, 
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
@@ -35,9 +35,8 @@ module data_block32B(
     // parameter definition //
     wire [7:0] word_ena = (1 << word_offset);
     wire [31:0] word_o [0:7];
-    // The cache selects either a refill or a CPU write. The late
-    // store-hit signal needs to drive only the byte enables. Data can
-    // reach each BRAM independently of the tag comparison.
+    // The write port handles a refill or the previous store. The read
+    // port independently serves the current lookup or writeback.
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
@@ -49,7 +48,7 @@ module data_block32B(
             ) b (
                 .clk(clk), 
                 .we(wea),
-                .waddr(index), 
+                .waddr(write_index),
                 .din(data_i),
                 .raddr(index), 
                 .dout(word_o[j])
