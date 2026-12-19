@@ -467,18 +467,17 @@ module dcache_pro(
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
-    
-    always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+    // The BRAM returns its word on the edge following lookup. Capture
+    // its way at the same edge. RECOMP reads the refilled way before
+    // the replacement bit toggles. Invalidations clear the selection.
+    always @(posedge clk)
+        data_o_sel <= (cs == RECOMP) ? lru : (match1 && !wr_vld[1]);
+
+    always @(*) begin
+        cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
     end
-	
-	always@(posedge clk or negedge rst_n)begin
+
+    always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)
 			dcache_data_vld_o <= 0;
 		else

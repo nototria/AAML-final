@@ -14,14 +14,22 @@ module NpuScores (
     reg [4:0] column, pos;
     reg [6:0] ties;
     reg signed [7:0] peak;
-    reg mapped, flushing;
+    // Compare the four lanes first. Register their maximum and tie
+    // count before updating the running row result. Keep backpressure
+    // asserted until the last word has passed both reduction stages.
+    reg mapped, reducing, flushing;
+    reg first_word, last_word;
+    reg signed [7:0] word_peak;
+    reg [2:0] word_count;
     reg signed [7:0] y [0:3];
     wire signed [7:0] left = y[0] > y[1] ? y[0] : y[1];
     wire signed [7:0] right = y[2] > y[3] ? y[2] : y[3];
     wire signed [7:0] best = (&pos) ? y[0] : left > right ? left : right;
+    wire [2:0] left_count = y[0] == y[1] ? 3'd2 : 3'd1;
+    wire [2:0] right_count = y[2] == y[3] ? 3'd2 : 3'd1;
     wire [2:0] count = (&pos) ? 3'd1 :
-        {2'b0,y[0] == best} + {2'b0,y[1] == best} +
-        {2'b0,y[2] == best} + {2'b0,y[3] == best};
+                       left > right ? left_count :
+                       right > left ? right_count : left_count + right_count;
     wire [31:0] result = probability[ties[6:2]];
     wire [7:0] prob = result[ties[1:0]*8 +: 8];
     wire [31:0] current = score[column];
@@ -39,23 +47,30 @@ module NpuScores (
         if (load && !index[6]) transform[index[5:0]] <= data;
         if (load && index[6]) probability[index[4:0]] <= data;
         mapped <= read;
+        reducing <= mapped;
+        first_word <= pos == 0;
+        last_word <= &pos;
+        word_peak <= best;
+        word_count <= count;
         pos <= column;
         if (!rst_n || load) begin
             column <= 0;
             valid <= 0;
             flushing <= 0;
             mapped <= 0;
+            reducing <= 0;
         end else begin
             if (valid || read) column <= column + 1'b1;
             if (read && &column) flushing <= 1;
             if (valid && &column) valid <= 0;
-            if (mapped) begin
+            if (mapped)
                 score[pos] <= {y[3],y[2],y[1],y[0]};
-                if (pos == 0 || best > peak) begin
-                    peak <= best;
-                    ties <= {4'd0,count};
-                end else if (best == peak) ties <= ties + {4'd0,count};
-                if (&pos) begin
+            if (reducing) begin
+                if (first_word || word_peak > peak) begin
+                    peak <= word_peak;
+                    ties <= {4'd0,word_count};
+                end else if (word_peak == peak) ties <= ties + {4'd0,word_count};
+                if (last_word) begin
                     flushing <= 0;
                     valid <= 1;
                 end
