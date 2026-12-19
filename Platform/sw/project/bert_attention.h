@@ -15,8 +15,10 @@ uint32_t UniformRange();
 void MarkUniform(int head);
 uint8_t UniformHeads();
 const int8_t* UniformRow();
-bool ContinueGemm();
-void FinishGemmDma();
+bool ContinueGemm(const int8_t* input, bool* resident);
+void FinishGemmDma(const int8_t* resident);
+const int8_t* CompressedWeights(const int8_t* weights, const int32_t* bias,
+                                int rows, int cols);
 int GemmLayout();  // 0 regular, 1 V, 2 Q, 3 K, 4 P*V
 int8_t* GemmDestination();
 void PackedGemmDone();

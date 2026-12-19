@@ -71,11 +71,17 @@ module NpuArray (
     // Register the write data and both addresses locally for every
     // group of eight RAM banks. This limits routing delay across the array.
     genvar i,j;
+    wire [15:0] group_capture;
     wire [2:0] wr_row [0:15];
     wire [8:0] wr_word [0:15], rd_word [0:15];
     wire [3:0] wr_mask [0:15];
     wire [31:0] wr_data [0:15];
     generate for (i=0;i<16;i=i+1) begin : group
+        // Each local strobe drives 8 rows instead of one global
+        // capture driving all 3456 bits of the serialization registers.
+        (* dont_touch="yes" *) reg capture_q;
+        always @(posedge clk) capture_q <= rst_n && last_pipe[5];
+        assign group_capture[i] = capture_q;
         (* dont_touch="yes" *) reg [2:0] row_q;
         (* dont_touch="yes" *) reg [8:0] word_q, read_q;
         (* dont_touch="yes" *) reg [3:0] mask_q;
@@ -158,7 +164,7 @@ module NpuArray (
                 total <= a + b;
                 if (valid_pipe[5])
                     acc <= (first_pipe[5] ? 27'sd0 : acc) + {{9{total[17]}},total};
-                if (capture) serial <= acc;
+                if (group_capture[G]) serial <= acc;
                 else if (shifting) serial <= chain[2*i+j+1];
             end
         end

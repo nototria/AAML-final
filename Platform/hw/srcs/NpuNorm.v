@@ -164,6 +164,7 @@ module NpuNorm (
     input param_load, input a_load, input b_load,
     input [14:0] index, input [31:0] data,
     input start, input [4:0] rows, input broadcast_a, input bank,
+    input first_bank, input last_bank,
     output valid, output [15:0] value
 );
     reg running;
@@ -171,17 +172,22 @@ module NpuNorm (
     reg [8:0] tick;
     wire [7:0] issue = tick[7:0];
     wire [7:0] mean, variance;
-    reg [7:0] prev_mean, root;
+    reg [7:0] prev_mean, root, square_row;
     reg [7:0] res_pipe;
     reg [4:0] sq_pipe;
     reg [27:0] affine_pipe;
     wire issuing = running && !tick[8];
     wire write_row = res_pipe[7];
     assign valid = affine_pipe[27];
+    // Bank boundaries are multiples of four rows, so the ring index
+    // wraps naturally. The mean, square row and gain indices stay live
+    // during stalls with tick held at zero. Resume both delayed stages
+    // at row zero of the next bank, draining only at the end of the tensor.
+    wire [4:0] last_round = last_bank ? rows + 1'b1 : rows - 1'b1;
     always @(posedge clk) begin
         res_pipe <= rst_n ? {res_pipe[6:0],issuing && row < rows} : 0;
-        sq_pipe <= rst_n ? {sq_pipe[3:0],issuing && row > 0 && row <= rows} : 0;
-        affine_pipe <= rst_n ? {affine_pipe[26:0],issuing && row >= 2} : 0;
+        sq_pipe <= rst_n ? {sq_pipe[3:0],issuing && (!first_bank || row > 0) && row <= rows} : 0;
+        affine_pipe <= rst_n ? {affine_pipe[26:0],issuing && (!first_bank || row >= 2)} : 0;
         if (!rst_n) begin
             running <= 0;
             row <= 0;
@@ -194,7 +200,7 @@ module NpuNorm (
             if (tick == 283) begin
                 tick <= 0;
                 row <= row + 1'b1;
-                if (row == rows + 1'b1) running <= 0;
+                if (row == last_round) running <= 0;
             end else tick <= tick + 1'b1;
         end
     end
@@ -211,11 +217,11 @@ module NpuNorm (
         addr <= index;
         wd <= data;
         if (param) case (addr)
-            24384: mul0 <= wd;
-            24385: cfg0 <= wd;
-            24386: mul1 <= wd;
-            24387: cfg1 <= wd;
-            24388: zeros <= wd;
+            22400: mul0 <= wd;
+            22401: cfg0 <= wd;
+            22402: mul1 <= wd;
+            22403: cfg1 <= wd;
+            22404: zeros <= wd;
             default: ;
         endcase
     end
@@ -225,7 +231,7 @@ module NpuNorm (
     // fits in one 18-kibit BRAM, with no simultaneous read/write conflict.
     (* ram_style="block" *) reg [15:0] sq_mem [0:1023], affine_mem [0:1023];
     (* ram_style="block" *) reg [31:0] gamma_code [0:127], beta [0:127];
-    (* ram_style="distributed" *) reg [31:0] roots [0:63];
+    (* ram_style="distributed" *) reg [31:0] roots [0:63], mean_rows [0:63];
     reg [31:0] word_a, word_b, gamma_word, beta_word;
     reg [15:0] x, sq_x;
     reg upper;
@@ -235,7 +241,7 @@ module NpuNorm (
     wire [15:0] beta_pair = upper ? beta_word[31:16] : beta_word[15:0];
 
     wire [15:0] added, squared, factor, scaled_x, scaled_mean, shifted;
-    NormAdd add_in(clk, param && addr[14:10] == 20, addr[9:0], wd,
+    NormAdd add_in(clk, param && addr[14:10] == 18, addr[9:0], wd,
                    zeros[7:0], a_pair, b_pair, added);
     // Squared differences and FFN never run concurrently. Split
     // the 64 KiB table into four banks so one FFN read gathers a
@@ -243,21 +249,22 @@ module NpuNorm (
     wire [15:0] lut [0:3];
     reg [1:0] sa0,sa1,sa2,sa3;
     always @(posedge clk) begin
-        sa0 <= mean[7:6]; sa1 <= sa0; sa2 <= sa1; sa3 <= sa2;
+        sa0 <= square_row[7:6]; sa1 <= sa0; sa2 <= sa1; sa3 <= sa2;
     end
     genvar i;
     generate for (i=0; i<4; i=i+1) begin : shared
         NormByteTable #(.BITS(14)) square(
             clk, use_ffn ? ffn_we[i] : param && addr[14:12] == i,
             use_ffn ? ffn_wr : addr[11:0], use_ffn ? ffn_data : wd,
-            {mean[5:0],sq_x[7:0]}, use_ffn ? ffn_rd : {mean[5:0],sq_x[15:8]},
+            {square_row[5:0],sq_x[7:0]},
+            use_ffn ? ffn_rd : {square_row[5:0],sq_x[15:8]},
             lut[i]);
         assign ffn_out[i*8+:8] = lut[i][15:8];
     end endgenerate
     assign squared = lut[sa3];
-    NormByteTable #(.BITS(14)) gamma(clk, param && addr[14:12] == 4,
-                                    addr[11:0], wd, {root,codes[5:0]},
-                                    {root,codes[13:8]}, factor);
+    NormByteTable #(.BITS(13)) gamma(clk, param && addr[14:11] == 8,
+                                    addr[10:0], wd, {root[6:0],codes[5:0]},
+                                    {root[6:0],codes[13:8]}, factor);
 
     // Delay each branch to meet its partner after the table (4 cycles),
     // multiplier (9 cycles) and subtraction (7 cycles).
@@ -271,30 +278,37 @@ module NpuNorm (
     end
     NormMul mul_x(clk, mul0, cfg0, x_delay[4*16-1 -: 16], factor, scaled_x);
     NormMul mul_mean(clk, mul1, cfg1, {2{prev_mean}}, factor, scaled_mean);
-    NormAdd sub(clk, param && addr[14:10] == 21, addr[9:0], wd,
+    NormAdd sub(clk, param && addr[14:10] == 19, addr[9:0], wd,
                 zeros[15:8], beta_delay[13*16-1 -: 16], scaled_mean, shifted);
-    NormAdd add_out(clk, param && addr[14:10] == 22, addr[9:0], wd,
+    NormAdd add_out(clk, param && addr[14:10] == 20, addr[9:0], wd,
                     zeros[23:16], scaled_delay[7*16-1 -: 16], shifted, value);
 
-    NormMean first_mean(clk, param && addr[14:8] == 92, addr[7:0], wd[17:0],
+    NormMean first_mean(clk, param && addr[14:8] == 84, addr[7:0], wd[17:0],
                         tick, write_row, added, mean);
-    NormMean second_mean(clk, param && addr[14:8] == 93, addr[7:0], wd[17:0],
+    NormMean second_mean(clk, param && addr[14:8] == 85, addr[7:0], wd[17:0],
                          tick, sq_pipe[4], squared, variance);
 
     wire [31:0] root_word = roots[variance[7:2]];
+    wire [31:0] row_word = mean_rows[mean[7:2]];
     wire [9:0] write_index = {row[1:0],issue - 8'd8};
     always @(posedge clk) begin
         if (a_load) a[index[10:0]] <= data;
         if (b_load) b[index[10:0]] <= data;
-        if (param && addr[14:7] == 188) gamma_code[addr[6:0]] <= wd;
-        if (param && addr[14:7] == 189) beta[addr[6:0]] <= wd;
-        if (param && addr[14:6] == 380) roots[addr[5:0]] <= wd;
+        if (param && addr[14:7] == 172) gamma_code[addr[6:0]] <= wd;
+        if (param && addr[14:7] == 173) beta[addr[6:0]] <= wd;
+        if (param && addr[14:6] == 348) roots[addr[5:0]] <= wd;
+        if (param && addr[14:6] == 349) mean_rows[addr[5:0]] <= wd;
         if (write_row) begin
             sq_mem[write_index] <= added;
             affine_mem[write_index] <= added;
         end
         if (tick == 264) prev_mean <= mean;
-        if (tick == 282) root <= root_word[variance[1:0]*8 +: 8];
+        // The first mean is ready at tick 278. Select its packed square
+        // row before the next round, preserving prev_mean for the affine.
+        if (tick == 282) begin
+            root <= root_word[variance[1:0]*8 +: 8];
+            square_row <= row_word[mean[1:0]*8 +: 8];
+        end
 
         word_a <= a[{broadcast_a ? 4'd0 : {bank,row[2:0]},issue[7:1]}];
         word_b <= b[{{bank,row[2:0]},issue[7:1]}];

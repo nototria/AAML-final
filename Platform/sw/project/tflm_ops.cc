@@ -22,6 +22,7 @@ using namespace tflite;
 
 constexpr int kTokens = 125;
 constexpr int kMaxTensors = 512;
+struct WeightStream;
 struct FfnRun;
 struct NormRun;
 struct HeadPlan {
@@ -48,10 +49,12 @@ struct TensorPlan {
   int first_copy;
   int second_copy;
   HeadPlan* heads;
+  const WeightStream* stream;
 };
 TensorPlan plan[kMaxTensors];
 TensorPlan* active_gemm;
 TensorPlan* dma_next;
+const int8_t* dma_resident;
 
 // The lifetime of K and Q ends at Q*K. Their buffers can then hold V and
 // P*V respectively. Keep these separate from arena-managed activations,
@@ -323,24 +326,48 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
   const auto& gain = Data<OpDataMul>(b.ops[6]);
   if (!square || !epsilon.scalar || !epsilon.table || !inverse ||
       !gain.table || gain.scalar) return false;
-  memcpy(d.square, square, sizeof(d.square));
+  // Nearby quantized means frequently have identical squared differences
+  // for every input byte. Store one row per run, filling from the end so
+  // the live square rows and all following parameters form one DMA span.
+  int first = 256;
+  for (int m = -128; m <= 127; ++m) {
+    const auto* row = square + uint8_t(m) * 256;
+    if (first == 256 || memcmp(row, d.square + first * 256, 256) != 0) {
+      --first;
+      memcpy(d.square + first * 256, row, 256);
+    }
+    d.mean_row[uint8_t(m)] = first;
+  }
+  d.first_square = first;
   memcpy(d.beta, beta.data.uint8, sizeof(d.beta));
-  for (int i = 0; i < 256; ++i)
-    d.inverse[i] = inverse[int8_t(epsilon.table[i]) + 128];
 
   // Give each distinct gamma byte a code so the exact gain LUT fits in BRAM.
-  uint8_t code[256];
+  uint8_t code[256], gamma_value[64];
   memset(code, 255, sizeof(code));
   int used = 0;
   for (int i = 0; i < 512; ++i) {
     uint8_t value = gamma.data.uint8[i];
     if (code[value] == 255) {
       if (used == 64) return false;
-      code[value] = used++;
-      for (int x = 0; x < 256; ++x)
-        d.gain[x][code[value]] = gain.table[(x << 8) | value];
+      code[value] = used;
+      gamma_value[used++] = value;
     }
     d.channel[i] = code[value];
+  }
+
+  // Only values produced by epsilon + inverse root can index the gain.
+  // Verify the capacity for all possible variances before enabling the NPU.
+  memset(code, 255, sizeof(code));
+  int roots = 0;
+  for (int i = 0; i < 256; ++i) {
+    uint8_t root = inverse[int8_t(epsilon.table[i]) + 128];
+    if (code[root] == 255) {
+      if (roots == 128) return false;
+      for (int j = 0; j < used; ++j)
+        d.gain[roots][j] = gain.table[(root << 8) | gamma_value[j]];
+      code[root] = roots++;
+    }
+    d.inverse[i] = code[root];
   }
   return true;
 }
@@ -460,6 +487,101 @@ bool RunFfn(const FfnRun& run) {
   bert::BeginGemm(&b.ops[1].node);
   return BertGemm(run.project, run.rows, 2048, 512, hidden, run.weights,
                   b.tensors[b.In(1, 2)].data.i32, b.Tensor(1).data.int8, 6);
+}
+// Each 128-output tile keeps the original 64 KiB stride. The header holds
+// 128 bias words and the number of data words in the packed stream.
+constexpr int kTileWords = 16384;
+struct WeightStream {
+  const int8_t* original;
+  const int32_t* bias;
+  const int8_t* packed;
+  int rows, cols;
+};
+
+bool EncodeTile(const uint8_t* src, const int32_t* bias, uint32_t* tile,
+                const uint32_t code[4][256]) {
+  if (bias) memcpy(tile, bias, 512);
+  else memset(tile, 0, 512);
+  uint32_t word = 0;
+  int used = 0, next = 129;
+  // Append at most 28 bits at a time so every shift fits RV32.
+  auto put = [&](uint32_t value, int count) {
+    word |= value << used;
+    used += count;
+    if (used >= 32) {
+      if (next == kTileWords) return false;
+      tile[next++] = word;
+      used -= 32;
+      word = value >> (count - used);
+    }
+    return true;
+  };
+  for (int j = 0; j < 65536; j += 4) {
+    const uint32_t a = code[0][src[j]], b = code[1][src[j + 1]];
+    const uint32_t c = code[2][src[j + 2]], d = code[3][src[j + 3]];
+    const int ab = (a >> 30) + (b >> 30);
+    const int abc = ab + (c >> 30);
+    const uint32_t tail = ((a >> 28) & 3) | (((b >> 28) & 3) << (a >> 30)) |
+                          (((c >> 28) & 3) << ab) | (((d >> 28) & 3) << abc);
+    if (!put((a | b | c | d) & 0x0fffffff, 28) ||
+        !put(tail, abc + (d >> 30))) return false;
+  }
+  if (used) {
+    if (next == kTileWords) return false;
+    tile[next++] = word;
+  }
+  tile[128] = next - 129;
+  return true;
+}
+
+void PlanCompression(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
+  constexpr int kTiles = 224;
+  alignas(65536) static uint32_t storage[kTiles * kTileWords];
+  static WeightStream streams[kTiles / 4];
+  static uint32_t code[4][256];
+  // The low 28 bits place the tag and five data bits in their final
+  // positions. The top nibble stores the extra bits and their length.
+  for (int i = 0; i < 256; ++i) {
+    int w = i < 128 ? i : i - 256;
+    uint32_t z = w < 0 ? -2 * w - 1 : 2 * w;
+    uint32_t tag = z < 64 ? z >> 5 : z < 128 ? 2 : 3;
+    uint32_t bits = tag > 1 ? tag - 1 : 0;
+    uint32_t extra = (z >> 5) & ((1u << bits) - 1);
+    for (int j = 0; j < 4; ++j)
+      code[j][i] = (tag << (2 * j)) | ((z & 31) << (8 + 5 * j)) |
+                   (extra << 28) | (bits << 30);
+  }
+  int used = 0;
+  for (int i = 0; i < count; ++i) {
+    Block b{ops + i, tensors};
+    if (b.Code(0) != BuiltinOperator_FULLY_CONNECTED || plan[b.Out(0)].skip ||
+        b.Tensor(0).type != kTfLiteInt8) continue;
+    const auto& w = tensors[b.In(0, 1)];
+    if (w.type != kTfLiteInt8 || !w.data.int8 ||
+        !(HasShape(w, {512, 512}) || HasShape(w, {2048, 512}))) continue;
+    int cols = w.dims->data[0];
+    int tiles = cols / 128;
+    if (used + tiles > kTiles) continue;
+    const int32_t* bias = nullptr;
+    if (b.ops[0].node.inputs->size > 2 && b.In(0, 2) >= 0) {
+      const auto& t = tensors[b.In(0, 2)];
+      if (t.type != kTfLiteInt32 || !t.data.i32 || !HasShape(t, {cols})) continue;
+      bias = t.data.i32;
+    }
+    auto* dst = storage + used * kTileWords;
+    int tile = 0;
+    while (tile < tiles &&
+           EncodeTile(w.data.uint8 + tile * 65536, bias ? bias + tile * 128 : nullptr,
+                      dst + tile * kTileWords, code)) ++tile;
+    // Publish the mapping only if every tile fits. Otherwise the original
+    // row-major weights remain valid and the next matrix reuses this space.
+    if (tile != tiles) continue;
+    int rows = micro::GetTensorShape(&b.Tensor(0)).FlatSize() / cols;
+    auto& stream = streams[used / 4];
+    stream = {w.data.int8, bias, reinterpret_cast<const int8_t*>(dst), rows, cols};
+    plan[b.Out(0)].stream = &stream;
+    used += tiles;
+  }
 }
 #endif
 
@@ -583,6 +705,7 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
 #ifdef __riscv
   PlanNorms(ops, allocations->tensors, count);
   PlanFfn(ops, allocations->tensors, count);
+  PlanCompression(ops, allocations->tensors, count);
   // Consecutive NPU operations can share a cache handoff. Link only
   // neighboring kernels that leave all tensor bytes untouched on the CPU.
   // The skipped copies and normalization arithmetic are part of the
@@ -600,6 +723,13 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
       continue;
     }
     if (i + step >= count) continue;
+    // A constant attention block can go straight to V. Its Q, K and
+    // score transforms are elided, and the uniform mask path only sets
+    // a probability pointer. EvalMul cancels this link on CPU fallback.
+    if (current.norm && i + step + 11 < count && plan[b.Out(step)].skip &&
+        plan[b.Out(step + 7)].mask_scores && plan[b.Out(step + 11)].layout == 1 &&
+        b.In(step + 11) == b.Out(step - 1))
+      step += 11;
     auto& next = plan[b.Out(step)];
     // A packed P*V needs no CPU transpose before the custom instruction.
     if (!next.skip && (b.Code(step) == BuiltinOperator_FULLY_CONNECTED ||
@@ -655,8 +785,11 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
       auto* out = micro::GetEvalOutput(ctx, &ops[3].node, 0);
       out->data.int8 = uniform ? uniform_row : masked_row;
       plan[Output(ops[3].node)].skip = uniform;
-      if (!uniform)
+      if (!uniform) {
+        dma_next = nullptr;
+        dma_resident = nullptr;
         for (int j = 0; j < kTokens; ++j) scores[j] = map[mask[j]];
+      }
       return kTfLiteOk;
     }
     if (uniform) {
@@ -704,6 +837,7 @@ TfLiteStatus EvalAdd(TfLiteContext* ctx, TfLiteNode* node) {
     bool done = BertNorm(a, b, run.output, &run.descriptor, run.broadcast,
                          nullptr, dma_next == &plan[id]);
     dma_next = done ? plan[id].next : nullptr;
+    dma_resident = dma_next ? run.output : nullptr;
     for (int i = 1; i <= 10; ++i) plan[Output(run.ops[i].node)].skip = done;
     if (done) return kTfLiteOk;
   }
@@ -790,6 +924,7 @@ bool tflite::bert::GatherNorm(TfLiteContext* ctx, TfLiteNode* node) {
     const auto* position = micro::GetEvalInput(ctx, &run.ops[0].node, 1)->data.int8;
     bool done = BertNorm(table, position, run.output, &run.descriptor, false, ids);
     dma_next = done ? plan[id].next : nullptr;
+    dma_resident = dma_next ? run.output : nullptr;
     for (int i = 0; i <= 10; ++i) plan[Output(run.ops[i].node)].skip = done;
     return done;
   }
@@ -840,15 +975,27 @@ const int8_t* tflite::bert::UniformRow() { return uniform_row; }
 
 // Consume the handoff before checking parameters, so even a rejected
 // command forces a fresh fence after the software fallback.
-bool tflite::bert::ContinueGemm() {
-  bool owned = active_gemm && active_gemm == dma_next;
+bool tflite::bert::ContinueGemm(const int8_t* input, bool* resident) {
+  const bool owned = active_gemm && active_gemm == dma_next;
+  *resident = owned && input && input == dma_resident;
   dma_next = nullptr;
+  dma_resident = nullptr;
   return owned;
 }
 
-void tflite::bert::FinishGemmDma() {
-  if (active_gemm) dma_next = active_gemm->next;
+void tflite::bert::FinishGemmDma(const int8_t* resident) {
+  dma_next = active_gemm ? active_gemm->next : nullptr;
+  dma_resident = dma_next ? resident : nullptr;
 }
+
+#ifdef __riscv
+const int8_t* tflite::bert::CompressedWeights(const int8_t* weights,
+                                              const int32_t* bias, int rows, int cols) {
+  const auto* s = active_gemm ? active_gemm->stream : nullptr;
+  return s && s->original == weights && s->bias == bias && s->rows == rows &&
+                 s->cols == cols ? s->packed : nullptr;
+}
+#endif
 
 int tflite::bert::GemmLayout() { return active_gemm ? active_gemm->layout : 0; }
 
@@ -876,6 +1023,7 @@ bool tflite::bert::SkipAttentionNode(const TfLiteNode* node) {
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     memset(plan, 0, sizeof(plan));
     dma_next = nullptr;
+    dma_resident = nullptr;
     cls_residual = nullptr;
     active_gemm = nullptr;
     fc = tflite::Register_FULLY_CONNECTED();

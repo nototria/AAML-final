@@ -100,7 +100,12 @@ module NPU (
     reg [4:0] shift;
     reg [7:0] rows;
     reg [11:0] depth, cols_left, stride;
-    reg broadcast_a, gather;
+    reg broadcast_a, gather, reuse_x;
+    // The descriptor omits the unused prefix of the square table.
+    reg [7:0] first_square;
+    wire [16:0] norm_offset = {3'd0,first_square,6'd0};
+    reg compressed;
+    reg [13:0] stream_words;
     // The CPU checks ID bounds and supplies one index per input token.
     // Each read fills a 512-byte row inside the current LayerNorm tile.
     reg [14:0] token [0:127];
@@ -181,7 +186,7 @@ module NPU (
             M_AXI_ARVALID <= 1;
             unissued <= rd_words;
             rd_left <= rd_words;
-            rd_index <= 0;
+            rd_index <= state == NORM_PARAMS ? norm_offset : 17'd0;
         end else begin
             if (read_req) begin
                 M_AXI_ARVALID <= 0;
@@ -199,12 +204,22 @@ module NPU (
 
     // Stream four weights per accepted beat. Short BMM columns need
     // additional clocks so that all 128 rows drain before the next capture.
+    // Compressed FCs use the same array, counters and rounding as raw
+    // INT8. Advance the MAC on a decoded group instead of a DDR beat.
     wire score_ready, score_valid;
+    wire zip_ready, zip_valid, zip_error;
+    wire [31:0] zip_weight;
+    wire decoding = compressed && state == MAC && !rd_go;
+    NpuInflate inflate_i (
+        .clk(clk), .active(decoding), .read(decoding && read_beat),
+        .data(M_AXI_RDATA), .ended(rd_left == 0), .ready(zip_ready),
+        .valid(zip_valid), .weights(zip_weight), .error(zip_error)
+    );
     reg [8:0] k_word;
     reg [6:0] col, gap;
-    assign M_AXI_RREADY = panel || (rd_left != 0) && (state != MAC || gap == 0) &&
+    assign M_AXI_RREADY = panel || (rd_left != 0) && (state != MAC || (compressed ? zip_ready : gap == 0)) &&
                           (state != SCORES || score_ready);
-    wire step = state == MAC && read_beat;
+    wire step = state == MAC && (compressed ? zip_valid : read_beat);
     wire first_k = k_word == 0;
     wire last_k = {1'b0,k_word} == depth[11:2] - 1'b1;
     wire last_col = {1'b0,col} == tile_cols - 1'b1;
@@ -229,6 +244,10 @@ module NPU (
         end
     end
 
+    // A compressed tile reserves its first 129 words for biases and
+    // the payload length. Never allow a damaged length to leave the tile.
+    wire payload_header = compressed && state == READ_BIAS && read_end;
+    wire bad_length = M_AXI_RDATA < 14336 || M_AXI_RDATA > 16255;
     always @(posedge clk) begin
         if (state == START_X) begin
             bank <= 0;
@@ -240,7 +259,9 @@ module NPU (
                 word_index <= 0;
             end
         end
-        if (state == READ_BIAS && read_beat) biases[rd_index[6:0]] <= M_AXI_RDATA;
+        if (payload_header) stream_words <= bad_length ? 14'd1 : M_AXI_RDATA[13:0];
+        if (state == READ_BIAS && read_beat && !rd_index[7])
+            biases[rd_index[6:0]] <= M_AXI_RDATA;
     end
     wire acc_valid, q_valid;
     wire single_row = rows == 1;
@@ -264,17 +285,33 @@ module NPU (
         .step(panel_step), .first_k(panel_first), .last_k(panel_last),
         .k_word(panel_word), .col(panel_col), .weight(panel_weight)
     );
+    // LayerNorm writes 125 contiguous rows of 128 words each. Mirror each
+    // accepted beat into the idle GEMM banks while the residual copy goes
+    // to DDR. Register WREADY and data before routing to the bank groups.
+    reg norm_push;
+    reg [31:0] norm_word;
+    reg [13:0] norm_position;
+    always @(posedge clk) begin
+        norm_push <= rst_n && op == 13 && M_AXI_WVALID && M_AXI_WREADY;
+        norm_word <= M_AXI_WDATA;
+        if (state == NORM_START) norm_position <= 0;
+        else if (norm_push) norm_position <= norm_position + 1'b1;
+    end
+
     NpuArray array_i (
         .clk(clk), .rst_n(rst_n),
-        .load((state == READ_X && read_beat) || insert || restore),
-        .load_row(insert ? out_row : restore ? restore_row : bank),
-        .load_word(insert ? insert_word : restore ? restore_word : word_index),
+        .load((state == READ_X && read_beat) || insert || restore || norm_push),
+        .load_row(insert ? out_row : restore ? restore_row :
+                  norm_push ? norm_position[13:7] : bank),
+        .load_word(insert ? insert_word : restore ? restore_word :
+                   norm_push ? {2'd0,norm_position[6:0]} : word_index),
         .load_mask(insert ? insert_mask : 4'hf),
-        .load_data(insert ? {4{quantized}} : restore ? ram_out : M_AXI_RDATA),
+        .load_data(insert ? {4{quantized}} : restore ? ram_out :
+                   norm_push ? norm_word : M_AXI_RDATA),
         .single_row(single_row), .step(step || panel_step),
         .first(panel ? panel_first : first_k), .last(panel ? panel_last : last_k),
         .k_word(panel ? panel_word : k_word),
-        .weight(panel ? panel_weight : M_AXI_RDATA),
+        .weight(panel ? panel_weight : compressed ? zip_weight : M_AXI_RDATA),
         .bias(params == 0 ? 32'b0 : biases[panel ? panel_col : col]),
         .x_offset({x_off > 8'h80,x_off}), .w_offset({w_off > 8'h80,w_off}),
         .result_valid(acc_valid), .result(acc)
@@ -290,7 +327,11 @@ module NPU (
     // previous result drains from a separate output bank.
     reg fill_bank, norm_bank, norm_active, norm_ready, norm_go;
     reg [4:0] norm_rows;
-    wire [13:0] calc_bytes = {norm_rows,9'd0};
+    // Carry the two rows still in the normalization pipeline into the
+    // next eight-row bank. Only the last bank needs two drain rounds.
+    reg norm_first, norm_final;
+    reg [4:0] completed_rows;
+    wire [13:0] calc_bytes = {completed_rows,9'd0};
     wire gather_load = gather && state == A_READ;
     wire [14:0] norm_index = state == NORM_PARAMS ? rd_index[14:0] :
                             gather_load ?
@@ -307,7 +348,7 @@ module NPU (
         .a_load(state == A_READ && read_beat), .b_load(state == B_READ && read_beat),
         .index(norm_index), .data(M_AXI_RDATA),
         .start(norm_go), .rows(norm_rows), .broadcast_a(broadcast_a),
-        .bank(norm_bank),
+        .bank(norm_bank), .first_bank(norm_first), .last_bank(norm_final),
         .valid(norm_valid), .value(norm_value)
     );
     always @(posedge clk) begin
@@ -407,7 +448,12 @@ module NPU (
     wire [8:0] wr_len = burst(M_AXI_AWADDR, {4'b0,wr_left});
     assign M_AXI_AWLEN = wr_len[7:0] - 1'b1;
     wire fetch_word = beats != 0 && (!M_AXI_WVALID || M_AXI_WREADY);
-    wire wr_done = M_AXI_BVALID && wr_left == {4'b0,wr_len} && wr_rows == 1;
+    // The interconnect preserves response order for the fixed AXI ID.
+    // Count a burst when its address and first beat become eligible.
+    // Keep the tile bank busy until the final response, even on errors.
+    reg [2:0] outstanding;
+    reg last_issued;
+    wire wr_done = M_AXI_BVALID && last_issued && outstanding == 1;
     (* ram_style="block" *) reg [31:0] tile [0:8191];
     always @(posedge clk) begin
         if (enables[0]) tile[put_index][7:0]   <= put_word[7:0];
@@ -428,6 +474,22 @@ module NPU (
     end
 
     reg issue;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            outstanding <= 0;
+            last_issued <= 0;
+        end else begin
+            if (issue != M_AXI_BVALID)
+                outstanding <= issue ? outstanding + 1'b1 : outstanding - 1'b1;
+            if (write_go) last_issued <= 0;
+            else if (issue) last_issued <= wr_left == {4'b0,wr_len} && wr_rows == 1;
+        end
+    end
+    // A stalled last beat is already safe in WDATA. The next burst can
+    // issue once AW has handshaken, without waiting for the B channel.
+    wire buffered = beats == 0 || (fetch_word && beats == 1);
+    wire advance_write = wr_busy && !issue && !last_issued && !M_AXI_AWVALID &&
+                         buffered && outstanding < 4;
     always @(posedge clk) begin
         if (!rst_n) begin
             M_AXI_AWVALID <= 0;
@@ -458,7 +520,7 @@ module NPU (
                 M_AXI_WVALID <= 0;
                 M_AXI_WLAST <= 0;
             end
-            if (M_AXI_BVALID && !wr_done) begin
+            if (advance_write) begin
                 issue <= 1;
                 if (wr_left != {4'b0,wr_len}) begin
                     M_AXI_AWADDR <= M_AXI_AWADDR + {21'b0,wr_len,2'b0};
@@ -479,7 +541,8 @@ module NPU (
     reg bus_error;
     always @(posedge clk) begin
         if (state == IDLE) bus_error <= 0;
-        else if ((read_beat && M_AXI_RRESP != 0) ||
+        else if ((payload_header && bad_length) || (decoding && zip_error) ||
+                 (read_beat && M_AXI_RRESP != 0) ||
                  (M_AXI_BVALID && M_AXI_BRESP != 0)) bus_error <= 1;
     end
 
@@ -490,7 +553,7 @@ module NPU (
         write_go <= 0;
         NPU_done <= 0;
         norm_go <= 0;
-        if (write_go && op == 13) dst <= dst + 4096;
+        if (write_go && op == 13) dst <= dst + {17'd0,row_words,2'b0};
         if (!rst_n) begin
             state <= IDLE;
             NPU_out <= 0;
@@ -512,11 +575,13 @@ module NPU (
                         layout <= rs2_i[2:0];
                     end
                     12: begin
+                        compressed <= rs1_i[24];
                         rows <= rs1_i[23:16];
                         depth <= rs1_i[11:0];
                         cols_left <= rs2_i[11:0];
                         repeat_pv <= rs2_i[12] && layout == 4;
                         test_qk <= rs2_i[13] && layout == 0;
+                        reuse_x <= rs2_i[14];
                         score_min <= rs2_i[23:16];
                         score_max <= rs2_i[31:24];
                         stride <= layout == 4 ? 12'd512 : rs2_i[11:0];
@@ -526,6 +591,7 @@ module NPU (
                     13: begin
                         broadcast_a <= rs1_i[0];
                         gather <= rs1_i[1];
+                        first_square <= rs2_i[7:0];
                         token_row <= 0;
                         rows <= 125;
                         NPU_done <= 0;
@@ -553,7 +619,9 @@ module NPU (
                 state <= IDLE;
             end
             FFN_COPY: if (panel_done && !restore) state <= TILE;
-            START_X: begin
+            // Keep START_X even for a resident input: it resets FFN packing.
+            START_X: if (reuse_x) state <= TILE;
+            else begin
                 rd_go <= 1;
                 rd_base <= src_a;
                 rd_words <= rows * depth[11:2];
@@ -561,10 +629,10 @@ module NPU (
             end
             READ_X: if (read_end) state <= TILE;
             TILE: begin
-                if (params != 0) begin
+                if (compressed || params != 0) begin
                     rd_go <= 1;
-                    rd_base <= params;
-                    rd_words <= {9'b0,tile_cols};
+                    rd_base <= compressed ? src_b : params;
+                    rd_words <= compressed ? 17'd129 : {9'b0,tile_cols};
                     state <= READ_BIAS;
                 end else state <= START_MAC;
             end
@@ -573,14 +641,17 @@ module NPU (
             START_MAC: if (projecting) state <= FFN_MAC;
             else begin
                 rd_go <= 1;
-                rd_base <= src_b;
-                rd_words <= weights_words;
+                rd_base <= compressed ? src_b + 516 : src_b;
+                rd_words <= compressed ? {3'd0,stream_words} : weights_words;
                 state <= MAC;
             end
             MAC: if (step && last_k && last_col) state <= DRAIN;
             DRAIN: if (q_valid && (single_row || &out_row) && {1'b0,out_col} == tile_cols-1'b1)
                 state <= WAIT_TILE;
-            WAIT_TILE: if (expanding) begin
+            // A corrupted stream may end early. Drain every remaining
+            // read response before starting another read or returning.
+            WAIT_TILE: if (rd_left != 0) state <= WAIT_TILE;
+            else if (expanding) begin
                 state <= cols_left > 128 ? NEXT_TILE : FINISH;
             end else if (!wr_busy) begin
                 if (tied_qk) begin
@@ -608,7 +679,7 @@ module NPU (
                 fill_bank <= 0;
                 rd_go <= 1;
                 rd_base <= params;
-                rd_words <= 24392;
+                rd_words <= 17'd22408 - norm_offset;
                 state <= NORM_PARAMS;
             end
             NORM_PARAMS: if (read_end) state <= A_START;
@@ -638,6 +709,10 @@ module NPU (
                 norm_active <= 1;
                 norm_go <= 1;
                 norm_rows <= chunk;
+                norm_first <= !norm_active;
+                norm_final <= rows <= 8;
+                completed_rows <= !norm_active ? 5'd6 :
+                                  rows <= 8 ? chunk + 5'd2 : 5'd8;
                 norm_bank <= fill_bank;
                 fill_bank <= !fill_bank;
                 if (rows > 8) begin

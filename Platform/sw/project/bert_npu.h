@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "bert_attention.h"
+#include "bert_norm.h"
 #include "cfu.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
@@ -26,8 +27,9 @@ inline bool BertAligned(const void* a, const void* b, const void* c,
 }
 
 inline bool BertNorm(const int8_t* a, const int8_t* b, int8_t* out,
-                     const void* descriptor, bool broadcast,
-                     const int32_t* ids = nullptr, bool owned = false) {
+                     const tflite::bert::NormDescriptor* descriptor,
+                     bool broadcast, const int32_t* ids = nullptr,
+                     bool owned = false) {
   if (!BertAligned(a, b, out, descriptor)) return false;
   if (ids) {
     for (int i = 0; i < 125; ++i) {
@@ -35,8 +37,9 @@ inline bool BertNorm(const int8_t* a, const int8_t* b, int8_t* out,
       cfu_op0_hw(14, i, ids[i]);
     }
   }
-  BertOperands(a, b, out, descriptor, owned);
-  return cfu_op0_hw(13, ids ? 2 : int(broadcast), 0) == 0;
+  const uint32_t first = descriptor->first_square;
+  BertOperands(a, b, out, descriptor->square + first * 256, owned);
+  return cfu_op0_hw(13, ids ? 2 : int(broadcast), first) == 0;
 }
 
 inline bool BertScores(const uint8_t* input, const int8_t* lookup,
@@ -51,7 +54,8 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
                      const int32_t* bias, int8_t* out, int layout = 0,
                      bool chained = false, bool repeat_pv = false,
                      uint32_t range = 0, int head = 0) {
-  bool owned = tflite::bert::ContinueGemm();
+  bool resident;
+  bool owned = tflite::bert::ContinueGemm(a, &resident);
   if (rows < 1 || rows > 128 || depth < 64 || depth > 2048 || depth % 4 ||
       cols < 1 || cols > 2048 || p.output_shift > 0 || p.output_shift < -31)
     return false;
@@ -86,9 +90,22 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
     cfu_op0_hw(10, offsets, p.output_multiplier);
     cfu_op0_hw(11, limits, layout);
   }
+  uint32_t shape = (rows << 16) | depth;
+  if (depth == 512 && (cols == 512 || cols == 2048)) {
+    if (const auto* packed = tflite::bert::CompressedWeights(weights, bias, rows, cols)) {
+      weights = packed;
+      shape |= 1u << 24;
+    }
+  }
   BertOperands(a, weights, dest, bias, chained || owned);
-  const uint32_t config = width | (int(repeat_pv) << 12) | range;
-  uint32_t result = cfu_op0_hw(12, (rows << 16) | depth, config);
+  // The on-chip copy is a full LayerNorm result. Its only consumers
+  // are the next packed projection or expansion, and Q directly after K.
+  const bool full = rows == 125 && depth == 512;
+  const bool reuse = owned && resident && full &&
+                     ((layout >= 1 && layout <= 3) || layout == 5);
+  const uint32_t config = width | (int(repeat_pv) << 12) |
+                          (int(reuse) << 14) | range;
+  uint32_t result = cfu_op0_hw(12, shape, config);
   if (range && result == 2) {
     // The whole Q*K tile was tied. No score bytes were written.
     tflite::bert::MarkUniform(head);
@@ -96,7 +113,7 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
     return false;
   }
   if (dest == out) {
-    tflite::bert::FinishGemmDma();
+    tflite::bert::FinishGemmDma(full && layout == 3 ? a : nullptr);
   } else {
     for (int r = 0; r < rows; ++r)
       memcpy(out + r * cols, dest + r * width, cols);

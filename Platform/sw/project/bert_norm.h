@@ -15,19 +15,23 @@ const int8_t* InverseRootTable(const TfLiteNode& node);
 
 // Word layout consumed by the LayerNorm DMA. All byte indices use the raw
 // INT8 bit pattern. Thresholds compare against signed sums of 512 elements.
+// DMA starts at first_square * 256 bytes. mean_row and inverse index the
+// packed square and gain tables respectively.
 struct alignas(32) NormDescriptor {
   uint8_t square[256 * 256];
-  uint8_t gain[256][64];
+  uint8_t gain[128][64];
   int64_t terms[6][256];
   int32_t limits[2][256];
   uint8_t channel[512];
   uint8_t beta[512];
-  int8_t inverse[256];
+  uint8_t inverse[256];
+  uint8_t mean_row[256];
   uint32_t mul[2][2];
   int8_t zero[4];
-  uint32_t reserved[3];
+  uint32_t first_square;
+  uint32_t reserved[2];
 };
-static_assert(sizeof(NormDescriptor) == 24392 * 4, "LayerNorm descriptor size");
+static_assert(sizeof(NormDescriptor) == 22408 * 4, "LayerNorm descriptor size");
 
 }  // namespace bert
 }  // namespace tflite
