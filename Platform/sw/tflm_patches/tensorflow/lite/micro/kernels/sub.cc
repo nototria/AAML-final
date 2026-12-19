@@ -76,6 +76,19 @@ static ArithmeticParams SubParams(const OpDataSub* data) {
   return op_params;
 }
 
+// BroadcastQuantSubSlow uses the same arithmetic per element. Check every
+// possible quantized right operand, including both saturation endpoints.
+bool bert::ConstantSub(const TfLiteNode& node, int8_t lhs, uint8_t* value) {
+  const auto p = SubParams(static_cast<const OpDataSub*>(node.user_data));
+  for (int i = -128; i <= 127; ++i) {
+    int8_t rhs = i, result;
+    reference_ops::SubElementwise(1, p, &lhs, &rhs, &result);
+    if (i != -128 && uint8_t(result) != *value) return false;
+    *value = result;
+  }
+  return true;
+}
+
 TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
                               TfLiteSubParams* params, const OpDataSub* data,
                               const TfLiteEvalTensor* input1,
@@ -150,6 +163,7 @@ static TfLiteStatus PrepareSubTable(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus SubEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   auto* params = reinterpret_cast<TfLiteSubParams*>(node->builtin_data);
 
   const TfLiteEvalTensor* input1 =

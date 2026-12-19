@@ -12,6 +12,8 @@
 namespace tflite {
 namespace bert {
 
+bool ConstantSub(const TfLiteNode& node, int8_t lhs, uint8_t* value);
+
 // The op's original Prepare and Eval functions use the first member directly.
 template <typename Params>
 struct BinaryData {
@@ -121,7 +123,6 @@ inline bool EvalTable(const uint8_t* table, const TfLiteEvalTensor* input1,
 template <typename Params>
 bool EvalBinary(TfLiteNode* node, const TfLiteEvalTensor* input1,
                 const TfLiteEvalTensor* input2, TfLiteEvalTensor* output) {
-  if (SkipAttentionNode(node)) return true;
   if (output->type != kTfLiteInt8) return false;
   const auto* data = static_cast<BinaryData<Params>*>(node->user_data);
   return EvalTable(data->table, input1, input2, output, data->scalar);

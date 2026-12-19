@@ -220,6 +220,7 @@ static TfLiteStatus PrepareSquaredDifferenceTable(TfLiteContext* context, TfLite
 }
 
 TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   OpData* data = reinterpret_cast<OpData*>(node->user_data);
 
   const TfLiteEvalTensor* input1 =

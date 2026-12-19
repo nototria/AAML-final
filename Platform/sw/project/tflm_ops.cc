@@ -44,6 +44,7 @@ struct TensorPlan {
   bool packed;
   int8_t value;
   const int8_t* mask_scores;
+  const int8_t* fixed_scores;
   const NodeAndRegistration* fused;
   int layout;
   int first_copy;
@@ -263,7 +264,7 @@ bool PrepareTerms(const Params& p, int64_t table[][256], bool subtract) {
   return true;
 }
 
-bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
+bool PrepareNorm(const Block& b, bert::NormDescriptor& d, int rows) {
   static const int kinds[] = {
       BuiltinOperator_ADD, BuiltinOperator_MEAN, BuiltinOperator_SQUARED_DIFFERENCE,
       BuiltinOperator_MEAN, BuiltinOperator_ADD, BuiltinOperator_RSQRT,
@@ -274,7 +275,7 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
     const auto& t = b.Tensor(i);
     int width = i == 1 || (i >= 3 && i <= 5) ? 1 : 512;
     if (b.Code(i) != kinds[i] || t.type != kTfLiteInt8 ||
-        !HasShape(t, {1, kTokens, width}) ||
+        !HasShape(t, {1, rows, width}) ||
         (i < 10 && plan[b.Out(i)].consumers != uses[i]))
       return false;
   }
@@ -288,8 +289,9 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
   const auto& rhs = b.tensors[b.In(0, 1)];
   const auto& gamma = b.tensors[b.In(6, 1)];
   const auto& beta = b.tensors[b.In(9)];
-  if ((!HasShape(lhs, {1, kTokens, 512}) && !HasShape(lhs, {kTokens, 512}) &&
-       !HasShape(lhs, {1, 512})) || !HasShape(rhs, {1, kTokens, 512}) ||
+  const int rhs_rows = &b.ops[0].node == cls_residual ? kTokens : rows;
+  if ((!HasShape(lhs, {1, rows, 512}) && !HasShape(lhs, {rows, 512}) &&
+       !HasShape(lhs, {1, 512})) || !HasShape(rhs, {1, rhs_rows, 512}) ||
       !HasShape(gamma, {512}) || !gamma.data.uint8 ||
       !HasShape(beta, {512}) || !beta.data.uint8)
     return false;
@@ -372,34 +374,105 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
   return true;
 }
 
+// For a single CLS row, keep the residual and both reductions on the CPU.
+// Pack exactly equivalent final ADD columns together. The SUB table then
+// maps a scaled mean and beta directly to a column of the compact ADD.
+struct alignas(32) ClsNorm {
+  uint8_t shift[256][256];
+  uint8_t output[256][64];
+};
+
+bool PrepareClsNorm(const Block& b, ClsNorm& d) {
+  const auto* sub = Data<OpDataSub>(b.ops[9]).table;
+  const auto* add = Data<OpDataAdd>(b.ops[10]).table;
+  if (!sub || !add || !Data<OpDataAdd>(b.ops[0]).table ||
+      !Data<OpDataMul>(b.ops[7]).table || !Data<OpDataMul>(b.ops[8]).table)
+    return false;
+  int count = 0;
+  uint8_t code[256];
+  for (int i = -128; i <= 127; ++i) {
+    int x = 0;
+    while (count && x < 256 && d.output[x][count - 1] == add[x * 256 + uint8_t(i)])
+      ++x;
+    if (x != 256) {
+      if (count == 64) return false;
+      for (x = 0; x < 256; ++x) d.output[x][count] = add[x * 256 + uint8_t(i)];
+      ++count;
+    }
+    code[uint8_t(i)] = count - 1;
+  }
+  for (int m = 0; m < 256; ++m)
+    for (int b = 0; b < 256; ++b) d.shift[m][b] = code[sub[b * 256 + m]];
+  return true;
+}
+
 struct NormRun {
   bert::NormDescriptor descriptor;
   const NodeAndRegistration* ops;
   int8_t* output;
   bool broadcast;
+  ClsNorm* cls;
 };
 
+void RunClsNorm(const NormRun& run, const uint8_t* a, const uint8_t* b) {
+  const auto& d = run.descriptor;
+  const auto& cls = *run.cls;
+  const auto* add = Data<OpDataAdd>(run.ops[0]).table;
+  const auto* mul = Data<OpDataMul>(run.ops[7]).table;
+  const auto* mean_mul = Data<OpDataMul>(run.ops[8]).table;
+  auto mean = [](const int32_t* limits, int sum) {
+    return uint8_t(std::upper_bound(limits, limits + 255, sum) - limits - 128);
+  };
+  uint8_t x[512];
+  int sum = 0;
+  for (int i = 0; i < 512; ++i) {
+    x[i] = add[(a[i] << 8) | b[i]];
+    sum += int8_t(x[i]);
+  }
+  const auto m = mean(d.limits[0], sum);
+  const auto* square = d.square + (d.mean_row[m] << 8);
+  int total = 0;
+  for (int i = 0; i < 512; ++i) total += int8_t(square[x[i]]);
+  const auto* gain = d.gain[d.inverse[mean(d.limits[1], total)]];
+  const auto* scaled_mean = mean_mul + (m << 8);
+  for (int i = 0; i < 512; ++i) {
+    uint8_t f = gain[d.channel[i]];
+    uint8_t scaled = mul[(x[i] << 8) | f];
+    uint8_t col = cls.shift[scaled_mean[f]][d.beta[i]];
+    run.output[i] = cls.output[scaled][col];
+  }
+}
+
 void PlanNorms(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
-  static NormRun runs[15];
+  static NormRun runs[17];
+  static ClsNorm cls[2];
+  int singles = 0;
   // A fused write occurs ten nodes earlier than the corresponding ADD.
   // Give it independent storage and check lifetimes before reusing a bank.
   alignas(32) static int8_t outputs[2][kTokens * 512];
   int busy_until[2] = {-1, -1};
   int n = 0;
-  for (int i = 0; i + 10 < count && n < 15; ++i) {
+  for (int i = 0; i + 10 < count && n < 17; ++i) {
     Block b{ops + i, tensors};
     if (b.Code(0) != BuiltinOperator_ADD || b.Code(1) != BuiltinOperator_MEAN)
       continue;
     int bank = n % 2;
     auto& run = runs[n];
-    if (busy_until[bank] >= i || !PrepareNorm(b, run.descriptor)) continue;
+    const int rows = HasShape(b.Tensor(0), {1, 1, 512}) ? 1 : kTokens;
+    if (busy_until[bank] >= i || !PrepareNorm(b, run.descriptor, rows)) continue;
+    run.cls = nullptr;
+    if (rows == 1) {
+      if (singles == 2 || !PrepareClsNorm(b, cls[singles])) continue;
+      run.cls = &cls[singles++];
+      for (int j = 1; j <= 10; ++j) plan[b.Out(j)].skip = true;
+    }
     busy_until[bank] = plan[b.Out(10)].last_reader;
     run.output = outputs[bank];
     run.ops = b.ops;
     run.broadcast = HasShape(tensors[b.In(0)], {1, 512});
     b.Tensor(10).data.int8 = run.output;
     plan[b.Out(0)].norm = &run;
-    if (i > 0 && !run.broadcast && b.Code(-1) == BuiltinOperator_GATHER &&
+    if (!run.cls && i > 0 && !run.broadcast && b.Code(-1) == BuiltinOperator_GATHER &&
         b.Out(-1) == b.In(0) && plan[b.Out(-1)].consumers == 1) {
       auto* p = static_cast<const TfLiteGatherParams*>(ops[i-1].node.builtin_data);
       const auto& table = tensors[b.In(-1)];
@@ -598,6 +671,73 @@ bool Resize(TfLiteContext* ctx, TfLiteEvalTensor& t, int axis, int length = 1) {
   return true;
 }
 
+void ScoreTable(const NodeAndRegistration* ops, uint8_t mask, int8_t* table) {
+  const auto* scale = Data<OpDataMul>(ops[0]).table;
+  const auto* add_mask = Data<OpDataAdd>(ops[1]).table;
+  const auto* bias = Data<OpDataAdd>(ops[2]).table;
+  for (int x = 0; x < 256; ++x)
+    table[x] = bias[add_mask[(scale[x] << 8) | mask]];
+  memcpy(table + 256, probability, sizeof(probability));
+  table[382] = table[383] = 0;
+}
+
+// Prove the initial mask independent of all input bytes. Only elide it
+// when every reader is a fused attention block with its own score table.
+void PlanMask(TfLiteContext* ctx, const Block& b, int count) {
+  if (count < 5) return;
+  const int kinds[] = {BuiltinOperator_RESHAPE, BuiltinOperator_CAST,
+                       BuiltinOperator_QUANTIZE, BuiltinOperator_SUB,
+                       BuiltinOperator_MUL};
+  const TfLiteType types[] = {kTfLiteInt32, kTfLiteFloat32, kTfLiteInt8,
+                              kTfLiteInt8, kTfLiteInt8};
+  for (int i = 0; i < 5; ++i) {
+    if (b.Code(i) != kinds[i] || b.Tensor(i).type != types[i] ||
+        !HasShape(b.Tensor(i), {1, 1, 1, kTokens}) ||
+        (i && b.In(i, i == 3 ? 1 : 0) != b.Out(i - 1)) ||
+        (i < 4 && plan[b.Out(i)].consumers != 1))
+      return;
+  }
+  // The left input to SUB must be immutable. PrepareBinary already
+  // verifies the scalar right input to MUL before setting m.scalar.
+  const auto& lhs = b.tensors[b.In(3)];
+  const auto& m = Data<OpDataMul>(b.ops[4]);
+  if (lhs.type != kTfLiteInt8 || !HasShape(lhs, {}) || !lhs.data.int8 ||
+      b.tensors[b.In(4, 1)].type != kTfLiteInt8 || !m.scalar || !m.table)
+    return;
+  auto* mc = GetMicroContext(ctx);
+  auto* scalar = mc->AllocateTempInputTensor(&b.ops[3].node, 0);
+  if (!scalar) return;
+  const bool fixed = IsConstantTensor(scalar);
+  mc->DeallocateTempTfLiteTensor(scalar);
+  uint8_t difference;
+  if (!fixed || !bert::ConstantSub(b.ops[3].node, *lhs.data.int8, &difference))
+    return;
+  const uint8_t mask = m.table[difference];
+  alignas(32) static int8_t tables[2][384];
+  int readers = 0, dynamic = 0;
+  for (int i = 5; i + 3 < count; ++i) {
+    const auto& p = plan[b.Out(i)];
+    if (p.fused != b.ops + i || b.In(i + 1, 1) != b.Out(4)) continue;
+    ++readers;
+    if (!p.mask_scores) ++dynamic;
+  }
+  if (!readers || readers != plan[b.Out(4)].consumers || dynamic > 2) return;
+  for (int i = 0; i < 5; ++i) plan[b.Out(i)].skip = true;
+  for (int i = 5; i + 3 < count; ++i) {
+    auto& p = plan[b.Out(i)];
+    if (p.fused != b.ops + i || b.In(i + 1, 1) != b.Out(4)) continue;
+    if (p.mask_scores) {
+      p.skip = plan[b.Out(i + 3)].skip = true;
+      b.Tensor(i + 3).data.int8 = uniform_row;
+    } else {
+      auto* table = tables[--dynamic];
+      ScoreTable(p.fused, mask, table);
+      p.fixed_scores = table;
+      if (p.heads) p.heads->mask = nullptr;
+    }
+  }
+}
+
 TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(ctx, fc.prepare(ctx, node));
   // The classifier comes after all encoder operators in the bundled model.
@@ -702,6 +842,7 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
     }
     i += 18;
   }
+  PlanMask(ctx, {ops, allocations->tensors}, count);
 #ifdef __riscv
   PlanNorms(ops, allocations->tensors, count);
   PlanFfn(ops, allocations->tensors, count);
@@ -764,22 +905,22 @@ TfLiteStatus EvalFc(TfLiteContext* ctx, TfLiteNode* node) {
 }
 
 TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   int id = Output(*node);
   if (id < kMaxTensors && plan[id].fused) {
     const auto* ops = plan[id].fused;
-    const auto* scale = Data<OpDataMul>(ops[0]).table;
-    const auto* add_mask = Data<OpDataAdd>(ops[1]).table;
-    const auto* bias = Data<OpDataAdd>(ops[2]).table;
-    const auto* mask = micro::GetEvalInput(ctx, &ops[1].node, 1)->data.uint8;
+    const auto* lookup = plan[id].fixed_scores;
+    const uint8_t* mask = lookup ? nullptr :
+        micro::GetEvalInput(ctx, &ops[1].node, 1)->data.uint8;
     const auto* src = micro::GetEvalInput(ctx, node, 0)->data.uint8;
     // Compose three already rounded integer lookups for a uniform mask.
     // Keep column-dependent masks exact as well.
     const auto* heads = plan[id].heads;
-    bool uniform = heads ? heads->uniform : true;
-    if (!heads)
+    bool uniform = lookup || !heads || heads->uniform;
+    if (!lookup && !heads)
       for (int j = 1; j < kTokens; ++j) uniform &= mask[j] == mask[0];
     uint8_t skip = heads ? heads->skip : 0;
-    alignas(32) int8_t lookup[256 + 128];
+    alignas(32) int8_t temporary[256 + 128];
     plan[Output(ops[3].node)].skip = false;
     if (const auto* map = plan[id].mask_scores) {
       auto* out = micro::GetEvalOutput(ctx, &ops[3].node, 0);
@@ -793,11 +934,11 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
       return kTfLiteOk;
     }
     if (uniform) {
-      for (int x = 0; x < 256; ++x)
-        lookup[x] = bias[add_mask[(scale[x] << 8) | mask[0]]];
+      if (!lookup) {
+        ScoreTable(ops, mask[0], temporary);
+        lookup = temporary;
+      }
 #ifdef __riscv
-      memcpy(lookup + 256, probability, sizeof(probability));
-      lookup[382] = lookup[383] = 0;
       if (skip == 255 || BertScores(src, lookup, probabilities, skip)) {
         plan[Output(ops[3].node)].skip = true;
         return kTfLiteOk;
@@ -812,6 +953,9 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
       } else if (uniform) {
         for (int j = 0; j < kTokens; ++j) row[j] = lookup[src[j]];
       } else {
+        const auto* scale = Data<OpDataMul>(ops[0]).table;
+        const auto* add_mask = Data<OpDataAdd>(ops[1]).table;
+        const auto* bias = Data<OpDataAdd>(ops[2]).table;
         for (int j = 0; j < kTokens; ++j)
           row[j] = bias[add_mask[(scale[src[j]] << 8) | mask[j]]];
       }
@@ -834,6 +978,13 @@ TfLiteStatus EvalAdd(TfLiteContext* ctx, TfLiteNode* node) {
     const auto& run = *plan[id].norm;
     const auto* a = micro::GetEvalInput(ctx, node, 0)->data.int8;
     const auto* b = micro::GetEvalInput(ctx, node, 1)->data.int8;
+    if (run.cls) {
+      dma_next = nullptr;
+      dma_resident = nullptr;
+      RunClsNorm(run, reinterpret_cast<const uint8_t*>(a),
+                reinterpret_cast<const uint8_t*>(b));
+      return kTfLiteOk;
+    }
     bool done = BertNorm(a, b, run.output, &run.descriptor, run.broadcast,
                          nullptr, dma_next == &plan[id]);
     dma_next = done ? plan[id].next : nullptr;
@@ -940,9 +1091,11 @@ void tflite::bert::BeginGemm(const TfLiteNode* node) {
     auto& h = *active_gemm->heads;
     // The mask broadcasts over heads and queries. Both packed producers
     // must have completed in hardware for their row norms to be current.
-    const auto* mask = h.mask->data.uint8;
     h.uniform = true;
-    for (int j = 1; j < kTokens; ++j) h.uniform &= mask[j] == mask[0];
+    if (h.mask) {
+      const auto* mask = h.mask->data.uint8;
+      for (int j = 1; j < kTokens; ++j) h.uniform &= mask[j] == mask[0];
+    }
     h.skip = 0;
     if (h.uniform && plan[h.q].skip && plan[h.k].skip) {
       uint32_t bits = cfu_op0_hw(16, uint32_t(h.limit), uint32_t(h.limit >> 32));

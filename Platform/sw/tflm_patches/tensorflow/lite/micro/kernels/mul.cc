@@ -52,6 +52,7 @@ static TfLiteStatus PrepareMulTable(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus MulEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   TFLITE_DCHECK(node->builtin_data != nullptr);
   auto* params = reinterpret_cast<TfLiteMulParams*>(node->builtin_data);
 

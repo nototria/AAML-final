@@ -145,6 +145,7 @@ static TfLiteStatus PrepareAddTable(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus AddEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   auto* params = reinterpret_cast<TfLiteAddParams*>(node->builtin_data);
 
   TFLITE_DCHECK(node->user_data != nullptr);

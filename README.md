@@ -19,13 +19,16 @@ During `AllocateTensors`, the following work happens once per evaluation, before
 
 - Prepare builds exact INT8 lookup tables for arithmetic, reciprocal square root, the pooler’s hyperbolic tangent and tied softmax probabilities. It finds the signed row-sum thresholds for each quantized mean using the reference rounding rules.
 - The registration wrappers check the attention dataflow, tensor consumers, dimensions and quantization parameters. They evaluate the score multiplier over all 256 possible INT8 values. In six blocks the result is constant, so Q, K and their product have no effect. The two rounded score additions become a 256-entry mask table. The mask is shared across heads and queries, so all eight heads can use one probability row. A uniform mask selects a precomputed row. Each head computes its own product with V. Broadcasting the output projection preserves the residual for every token.
+- The mask enters a RESHAPE, CAST, QUANTIZE, SUB and MUL chain. Prepare verifies both scalar constants and evaluates the original integer SUB with all 256 possible quantized right operands. In this model, every difference rounds to +127 and the MUL table maps it to +127. This proof covers any mask input. After checking that every mask reader is a fused attention block, the planner skips those five nodes, points the six constant blocks at the uniform probability row and precomputes two score tables for the other blocks.
 - The final slice selects token zero. After verifying that the intervening operations act independently on each token, the last residual, normalization and feedforward operations use only that token.
 - The planner sizes padded intermediate tensors. Two static buffers hold the packed projections and a third holds softmax probabilities. V uses contiguous token vectors. Q and K use contiguous 64-channel vectors. Padded keys are excluded from softmax and padded probabilities represent zero.
 - For 512-input fully connected layers with 512 or 2,048 outputs, Prepare tries lossless compression of each 128-output tile. It packs 128 bias words, one payload length and the encoded weights into a slot with the original 64 KiB stride. A 14 MiB static buffer holds up to 224 slots. If a matrix does not fit, all its tiles use the original weights. The accelerated path checks the original weight and bias pointers and dimensions at dispatch. The model and its INT8 values are unchanged.
 - Prepare also checks the residual and LayerNorm chains. Each matching chain gets a descriptor with signed mean thresholds, scalar rounding parameters, a squared-difference table and a gain table indexed by the actual distinct channel scales. A byte map shares consecutive identical square rows. The gain table keeps only values reachable through the inverse square root for all 256 possible variance bytes. ADD and SUB store the two terms of the final product independently. Hardware adds these signed terms before applying the reference rounding steps.
 - Each eligible pair of feedforward layers has the shape 512 → 2,048 → 512. Prepare checks that the expansion has one consumer, that a residual connection keeps its input live and that the intermediate INT8 zero point is −128. It copies the projection weights into 16-output panels in an 8 MiB buffer. The original weights remain available for the reference path.
 
-During `Invoke`, the remaining attention blocks combine their score transforms with the current mask. Hardware softmax requires a uniform quantized mask and a softmax difference cutoff of zero. A column-dependent mask uses the exact software path. The implementation does not reuse input-dependent state across samples.
+During `Invoke`, the CPU fuses the last two single-token LayerNorms. Three loops compute the residual and its sum, the squared deviations and their sum, and the output transform. The last loop selects an exact column of the final ADD using the SUB table. Prepare groups columns only if they agree for every possible value of the other operand. Operators that are already covered by a fused result return before loading their tensors.
+
+If the mask proof fails, the attention blocks still apply the runtime mask. Hardware softmax requires a uniform quantized mask and a softmax difference cutoff of zero. A column-dependent mask uses the exact software path. The implementation does not reuse input-dependent state across samples.
 
 For a uniform mask, the two dynamic blocks use an additional per-head test. Prepare finds the contiguous interval of Q × Kᵀ bytes around the quantized zero that map to one scaled score. It inverts the original rounding function by binary search to find a safe bound on the integer dot product. A proven tie lets P × V reuse one probability row. All other heads keep their full computation.
 
@@ -35,7 +38,7 @@ The CPU dispatches blocking CUSTOM-0 instructions through `sw/project/bert_npu.h
 
 The cache reads a second copy of each way’s tag using the execute-stage index. An explicit bypass handles a concurrent tag update. This shortens the hit decision that admits the next memory instruction. Late store-hit signals drive only the RAM byte enables. A register captures the selected cache way at lookup or refill so the writeback stage can use the returned word without repeating the tag comparison.
 
-The existing `fence.i` writeback walk now invalidates both ways once the set is clean. One fence covers every head of a batch multiplication. The planner also links adjacent hardware kernels when the CPU leaves all tensor data untouched. A failed dispatch or CPU padding copy requires a fresh fence. Up to four writes can be outstanding. Each command waits for the last AXI write response.
+The existing `fence.i` writeback walk now invalidates both ways once the set is clean. One fence covers every head of a batch multiplication. The planner also links adjacent hardware kernels when the CPU leaves all tensor data untouched. A failed dispatch or CPU padding copy requires a fresh fence. Each command waits for the last AXI write response.
 
 ### Streaming weights
 
@@ -66,24 +69,28 @@ The Arty A7-100T passed all five public cases and all ten output checks at 80 MH
 
 | Public case | Invoke cycles | Time (ms) |
 | --- | ---: | ---: |
-| 0 | 7,215,634 | 90.195 |
-| 1 | 6,827,019 | 85.338 |
-| 2 | 7,274,130 | 90.927 |
-| 3 | 7,461,541 | 93.269 |
-| 4 | 7,655,125 | 95.689 |
-| **Total** | **36,433,449** | **455.418** |
+| 0 | 6,881,751 | 86.022 |
+| 1 | 6,505,136 | 81.314 |
+| 2 | 6,946,865 | 86.836 |
+| 3 | 7,122,843 | 89.036 |
+| 4 | 7,306,646 | 91.333 |
+| **Total** | **34,763,241** | **434.541** |
 
-The first run averaged 91.084 ms per input. A second upload passed all five cases in 36,467,806 cycles (455.848 ms). The basic platform menu passed all 32 checks on both runs.
+The first run averaged 86.908 ms per input. A second upload passed all five cases in 34,762,142 cycles (434.527 ms). The basic platform menu passed all 32 checks on both runs.
 
-The previous 80 MHz release took 39,806,702 cycles (497.584 ms). The changes reduced the five-input latency by 8.47%. Compared with the specification's software measurement of 263,170,316,212 cycles at 65 MHz, the speedup is 8,890×. All times cover Invoke and exclude upload and one-time preparation.
+The earlier 80 MHz design (`20ca547`) took 39,806,702 cycles (497.584 ms). The changes reduced the five-input latency by 12.67%. With weight streaming, shorter normalization tables, activation reuse and overlapped writes, the intermediate 80 MHz build (`6d3b2e9`) took 36,433,449 cycles (455.418 ms). The final build also folds the quantized mask, fuses the two single-token normalization chains and skips tensor lookups in fused operators.
+
+Compared with the specification's software measurement of 263,170,316,212 cycles at 65 MHz, the speedup is 9,317×. All times cover Invoke and exclude upload and one-time preparation.
 
 ### Lossless compression and memory traffic
 
-For comparison, we kept the bitstream and clock fixed and ran a firmware build that selected the original INT8 weights for all 29 eligible matrices. The control passed all five public cases in 36,408,788 cycles (455.110 ms). The first compressed run took 24,661 cycles (0.308 ms) more than the control. The two compressed runs differed by 0.429 ms. These times include software dispatch and the rest of the model. With one control and two compressed runs we cannot establish a standalone speedup from compression.
+For comparison, we kept the bitstream and clock fixed and ran a firmware build that selected the original INT8 weights for all 29 eligible matrices. The control passed all five public cases in 34,881,473 cycles (436.018 ms). The earlier raw-weight control, before the mask and single-token optimizations, took 36,408,788 cycles (455.110 ms) on the same bitstream. These software changes saved 19.091 ms in the raw-weight comparison.
+
+The first compressed run took 118,232 cycles (1.478 ms) less than the control. The two compressed runs differed by 0.014 ms. The gap is small and includes the effect of firmware dispatch and code placement. We measured one raw run and two compressed runs. The comparison does not isolate the decoder’s execution time.
 
 All 212 tiles fit without fallback. Per input, compression reduced reads for the 29 matrices, including biases and headers, from 14,002,176 to 13,138,376 bytes. The smaller normalization descriptors saved 997,376 bytes and reusing 17 inputs saved another 1,088,000 bytes. These three changes saved 14,745,880 bytes across the five cases, including 4,319,000 bytes from compression.
 
-Compression reduces the bytes per weight, but the array still consumes at most four weights per cycle. The 212 dense tiles alone require at least 17,367,040 cycles (217.088 ms) over the five inputs. The decoder can cover some gaps in the incoming stream. When reads already keep the array busy, compression cannot make it issue any faster. In RTL simulation with an ideal bus, the decoder and headers added 6,360 cycles across the five inputs.
+Compression reduces the bytes per weight, but the array still consumes at most four weights per cycle. The 212 dense tiles alone require at least 17,367,040 cycles (217.088 ms) over the five inputs. The decoder can cover some gaps in the incoming stream. When reads already keep the array busy, compression cannot make it issue any faster. In RTL simulation with an ideal bus, the decoder and headers added 6,360 cycles across the five inputs. With simulated memory stalls (90% ready and valid probabilities and 16–31 cycles of initial read latency), compressed weights took 30,327,384 NPU cycles versus 31,521,110 with raw weights. These simulations exclude CPU execution time.
 
 The projection skipped 53,139 inactive feedforward channels out of 81,920. The two attention checks identified 29 uniform heads by the norm bound and 32 more by checking the score tiles, out of 80 dynamic heads. RTL traces recorded 96,264,072 bytes of NPU reads. Even if the 32-bit AXI channel returned one word every clock, those reads alone would take 300.825 ms at 80 MHz.
 
