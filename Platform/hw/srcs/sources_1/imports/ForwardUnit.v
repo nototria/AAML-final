@@ -1,7 +1,7 @@
 // Forwarding for the 5-stage pipeline.
 //
-// The register file writes on negedge (Register.v), which gives WB->ID
-// write-through for free, so only the two stages that sit between a producer
+// Register.v provides explicit WB->ID write-through, so only the two
+// stages that sit between a producer
 // and a consumer in EX need explicit forwarding paths:
 //
 //   MEM -> EX : producer one instruction ahead. Its result is already in the

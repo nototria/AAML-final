@@ -4,6 +4,8 @@
 #include <cstring>
 
 #include "bert_attention.h"
+#include "bert_norm.h"
+#include "tensorflow/lite/micro/kernels/sub.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/reference/softmax.h"
 #include "tensorflow/lite/micro/kernels/add.h"
@@ -19,12 +21,17 @@ using namespace tflite;
 
 constexpr int kTokens = 125;
 constexpr int kMaxTensors = 512;
+struct NormRun;
 struct TensorPlan {
+  NormRun* norm;
+  TensorPlan* next;
+  int last_reader;
   int consumers;
   bool skip;
   bool fill;
   bool packed;
   int8_t value;
+  const int8_t* mask_scores;
   const NodeAndRegistration* fused;
   int layout;
   int first_copy;
@@ -32,6 +39,7 @@ struct TensorPlan {
 };
 TensorPlan plan[kMaxTensors];
 TensorPlan* active_gemm;
+TensorPlan* dma_next;
 
 // The lifetime of K and Q ends at Q*K. Their buffers can then hold V and
 // P*V respectively. Keep these separate from arena-managed activations,
@@ -43,6 +51,7 @@ int8_t* PackedBuffer(int layout) { return (layout & 1) ? kv : qp; }
 const TfLiteNode* cls_residual;
 TfLiteRegistration fc, add, mul, softmax;
 int8_t probability[kTokens + 1];
+alignas(32) int8_t uniform_row[128], masked_row[128];
 // Fused MUL + ADD + ADD writes scores directly here for the immediately
 // following softmax. One workspace suffices for the serial interpreter.
 alignas(32) int8_t scores[8 * kTokens * kTokens];
@@ -219,6 +228,154 @@ struct Block {
   }
 };
 
+#ifdef __riscv
+// The ADD/SUB final high multiply is linear up to its first rounding.
+// Retain the full signed product in each term, then round their sum once.
+template <class Params>
+bool PrepareTerms(const Params& p, int64_t table[][256], bool subtract) {
+  if (p.output_shift != -18 || p.output_activation_min != -128 ||
+      p.output_activation_max != 127 || p.left_shift != 20) return false;
+  for (int x = 0; x < 256; ++x) {
+    int a = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+        (int8_t(x) + p.input1_offset) * (1 << p.left_shift),
+        p.input1_multiplier, p.input1_shift);
+    int b = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+        (int8_t(x) + p.input2_offset) * (1 << p.left_shift),
+        p.input2_multiplier, p.input2_shift);
+    table[0][x] = int64_t(a) * p.output_multiplier;
+    table[1][x] = int64_t(subtract ? -b : b) * p.output_multiplier;
+  }
+  return true;
+}
+
+bool PrepareNorm(const Block& b, bert::NormDescriptor& d) {
+  static const int kinds[] = {
+      BuiltinOperator_ADD, BuiltinOperator_MEAN, BuiltinOperator_SQUARED_DIFFERENCE,
+      BuiltinOperator_MEAN, BuiltinOperator_ADD, BuiltinOperator_RSQRT,
+      BuiltinOperator_MUL, BuiltinOperator_MUL, BuiltinOperator_MUL,
+      BuiltinOperator_SUB, BuiltinOperator_ADD};
+  static const int uses[] = {3, 2, 1, 1, 1, 1, 2, 1, 1, 1};
+  for (int i = 0; i < 11; ++i) {
+    const auto& t = b.Tensor(i);
+    int width = i == 1 || (i >= 3 && i <= 5) ? 1 : 512;
+    if (b.Code(i) != kinds[i] || t.type != kTfLiteInt8 ||
+        !HasShape(t, {1, kTokens, width}) ||
+        (i < 10 && plan[b.Out(i)].consumers != uses[i]))
+      return false;
+  }
+  if (b.In(1) != b.Out(0) || b.In(2) != b.Out(0) || b.In(2, 1) != b.Out(1) ||
+      b.In(3) != b.Out(2) || b.In(4) != b.Out(3) || b.In(5) != b.Out(4) ||
+      b.In(6) != b.Out(5) || b.In(7) != b.Out(0) || b.In(7, 1) != b.Out(6) ||
+      b.In(8) != b.Out(1) || b.In(8, 1) != b.Out(6) || b.In(9, 1) != b.Out(8) ||
+      b.In(10) != b.Out(7) || b.In(10, 1) != b.Out(9))
+    return false;
+  const auto& lhs = b.tensors[b.In(0)];
+  const auto& rhs = b.tensors[b.In(0, 1)];
+  const auto& gamma = b.tensors[b.In(6, 1)];
+  const auto& beta = b.tensors[b.In(9)];
+  if ((!HasShape(lhs, {1, kTokens, 512}) && !HasShape(lhs, {kTokens, 512}) &&
+       !HasShape(lhs, {1, 512})) || !HasShape(rhs, {1, kTokens, 512}) ||
+      !HasShape(gamma, {512}) || !gamma.data.uint8 ||
+      !HasShape(beta, {512}) || !beta.data.uint8)
+    return false;
+  for (int i = 0; i < 2; ++i) {
+    int op = i * 2 + 1;
+    const auto& axis = b.tensors[b.In(op, 1)];
+    if (!HasShape(axis, {1}) || !axis.data.i32 || axis.data.i32[0] != 2)
+      return false;
+    memcpy(d.limits[i], bert::MeanLimits(b.ops[op].node), 255 * sizeof(int32_t));
+
+    const auto& p = Data<OpDataMul>(b.ops[7 + i]).params;
+    if (p.output_shift < -15 || p.output_shift >= 0 ||
+        p.output_activation_min != -128 || p.output_activation_max != 127)
+      return false;
+    d.mul[i][0] = p.output_multiplier;
+    d.mul[i][1] = uint8_t(-p.input1_zero_point) |
+                  (uint8_t(-p.input2_zero_point) << 8) |
+                  (uint8_t(p.output_zero_point) << 16) |
+                  (uint32_t(-p.output_shift) << 24);
+  }
+  const auto& residual = Data<OpDataAdd>(b.ops[0]).params;
+  const auto& sub = Data<OpDataSub>(b.ops[9]).params;
+  const auto& output = Data<OpDataAdd>(b.ops[10]).params;
+  if (!PrepareTerms(residual, d.terms, false) ||
+      !PrepareTerms(sub, d.terms + 2, true) ||
+      !PrepareTerms(output, d.terms + 4, false)) return false;
+  d.zero[0] = residual.output_offset;
+  d.zero[1] = sub.output_offset;
+  d.zero[2] = output.output_offset;
+
+  const auto* square = bert::SquaredDifferenceTable(b.ops[2].node);
+  const auto& epsilon = Data<OpDataAdd>(b.ops[4]);
+  const auto* inverse = bert::InverseRootTable(b.ops[5].node);
+  const auto& gain = Data<OpDataMul>(b.ops[6]);
+  if (!square || !epsilon.scalar || !epsilon.table || !inverse ||
+      !gain.table || gain.scalar) return false;
+  memcpy(d.square, square, sizeof(d.square));
+  memcpy(d.beta, beta.data.uint8, sizeof(d.beta));
+  for (int i = 0; i < 256; ++i)
+    d.inverse[i] = inverse[int8_t(epsilon.table[i]) + 128];
+
+  // Give each distinct gamma byte a code so the exact gain LUT fits in BRAM.
+  uint8_t code[256];
+  memset(code, 255, sizeof(code));
+  int used = 0;
+  for (int i = 0; i < 512; ++i) {
+    uint8_t value = gamma.data.uint8[i];
+    if (code[value] == 255) {
+      if (used == 64) return false;
+      code[value] = used++;
+      for (int x = 0; x < 256; ++x)
+        d.gain[x][code[value]] = gain.table[(x << 8) | value];
+    }
+    d.channel[i] = code[value];
+  }
+  return true;
+}
+
+struct NormRun {
+  bert::NormDescriptor descriptor;
+  const NodeAndRegistration* ops;
+  int8_t* output;
+  bool broadcast;
+};
+
+void PlanNorms(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
+  static NormRun runs[15];
+  // A fused write occurs ten nodes earlier than the corresponding ADD.
+  // Give it independent storage and check lifetimes before reusing a bank.
+  alignas(32) static int8_t outputs[2][kTokens * 512];
+  int busy_until[2] = {-1, -1};
+  int n = 0;
+  for (int i = 0; i + 10 < count && n < 15; ++i) {
+    Block b{ops + i, tensors};
+    if (b.Code(0) != BuiltinOperator_ADD || b.Code(1) != BuiltinOperator_MEAN)
+      continue;
+    int bank = n % 2;
+    auto& run = runs[n];
+    if (busy_until[bank] >= i || !PrepareNorm(b, run.descriptor)) continue;
+    busy_until[bank] = plan[b.Out(10)].last_reader;
+    run.output = outputs[bank];
+    run.ops = b.ops;
+    run.broadcast = HasShape(tensors[b.In(0)], {1, 512});
+    b.Tensor(10).data.int8 = run.output;
+    plan[b.Out(0)].norm = &run;
+    if (i > 0 && !run.broadcast && b.Code(-1) == BuiltinOperator_GATHER &&
+        b.Out(-1) == b.In(0) && plan[b.Out(-1)].consumers == 1) {
+      auto* p = static_cast<const TfLiteGatherParams*>(ops[i-1].node.builtin_data);
+      const auto& table = tensors[b.In(-1)];
+      const auto& ids = tensors[b.In(-1, 1)];
+      if (p->axis == 0 && p->batch_dims == 0 && table.type == kTfLiteInt8 &&
+          HasShape(table, {30522, 512}) && ids.type == kTfLiteInt32 &&
+          HasShape(ids, {1, kTokens}))
+        plan[b.Out(-1)].norm = &run;
+    }
+    ++n;
+    i += 10;
+  }
+}
+#endif
+
 // The arena planner sizes activation buffers from EvalTensor dimensions
 // after Prepare. Copy the shapes before changing them to keep the model
 // immutable and reserve the full padded size for every packed tensor.
@@ -249,7 +406,10 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
     if (op.outputs->size != 1) return kTfLiteOk;
     for (int j = 0; j < op.inputs->size; ++j) {
       int id = op.inputs->data[j];
-      if (id >= 0) ++plan[id].consumers;
+      if (id >= 0) {
+        ++plan[id].consumers;
+        plan[id].last_reader = i;
+      }
     }
   }
   for (unsigned i = 0; i < graph->outputs()->size(); ++i)
@@ -287,12 +447,27 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
       continue;
     }
     for (int j = 0; j < 7; ++j) plan[b.Out(j)].skip = true;
-    plan[b.Out(7)].fill = true;
-    plan[b.Out(7)].value = score;
     // The mask is broadcast over heads and queries. Every query therefore
     // gets the same probability row, P*V result and output projection.
     for (int j = 7; j <= 10; ++j)
       TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(j), 2));
+    // BatchMatMul broadcasts a singleton head dimension over all V heads.
+    // Compose the two rounded ADDs for every possible mask byte once.
+    if (!p.diff_min && b.CanFuse()) {
+      const auto* mask = Data<OpDataAdd>(b.ops[8]).table + uint8_t(score) * 256;
+      const auto* bias = Data<OpDataAdd>(b.ops[9]).table;
+      auto* map = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, 256));
+      TF_LITE_ENSURE(ctx, map);
+      for (int x = 0; x < 256; ++x) map[x] = bias[mask[x]];
+      for (int j = 7; j <= 10; ++j) b.Tensor(j).dims->data[1] = 1;
+      plan[b.Out(7)].mask_scores = map;
+      plan[b.Out(7)].fused = plan[b.Out(10)].fused = b.ops + 7;
+      plan[b.Out(8)].skip = plan[b.Out(9)].skip = true;
+      b.Tensor(10).data.int8 = masked_row;
+    } else {
+      plan[b.Out(7)].fill = true;
+      plan[b.Out(7)].value = score;
+    }
     TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(14), 2));
     TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(15), 1));
     TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(16), 0));
@@ -304,6 +479,33 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
     }
     i += 18;
   }
+#ifdef __riscv
+  PlanNorms(ops, allocations->tensors, count);
+  // Consecutive NPU operations can share a cache handoff. Link only
+  // neighboring kernels that leave all tensor bytes untouched on the CPU.
+  // The skipped copies and normalization arithmetic are part of the
+  // producer. Any CPU fallback breaks the chain at run time.
+  for (int i = 0; i < count; ++i) {
+    const Block b{ops + i, allocations->tensors};
+    auto& current = plan[b.Out(0)];
+    if (current.skip) continue;
+    int step = 1;
+    if (current.norm) {
+      step = b.Code(0) == BuiltinOperator_GATHER ? 12 : 11;
+    } else if (current.layout) {
+      step = 3;
+    } else if (b.Code(0) != BuiltinOperator_FULLY_CONNECTED) {
+      continue;
+    }
+    if (i + step >= count) continue;
+    auto& next = plan[b.Out(step)];
+    // A packed P*V needs no CPU transpose before the custom instruction.
+    if (!next.skip && (b.Code(step) == BuiltinOperator_FULLY_CONNECTED ||
+                       next.layout == 4 ||
+                       (next.norm && b.Code(step) == BuiltinOperator_ADD)))
+      current.next = &next;
+  }
+#endif
   return kTfLiteOk;
 }
 
@@ -330,6 +532,14 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
     for (int j = 1; j < kTokens; ++j) uniform &= mask[j] == mask[0];
     alignas(32) int8_t lookup[256 + 128];
     plan[Output(ops[3].node)].skip = false;
+    if (const auto* map = plan[id].mask_scores) {
+      auto* out = micro::GetEvalOutput(ctx, &ops[3].node, 0);
+      out->data.int8 = uniform ? uniform_row : masked_row;
+      plan[Output(ops[3].node)].skip = uniform;
+      if (!uniform)
+        for (int j = 0; j < kTokens; ++j) scores[j] = map[mask[j]];
+      return kTfLiteOk;
+    }
     if (uniform) {
       for (int x = 0; x < 256; ++x)
         lookup[x] = bias[add_mask[(scale[x] << 8) | mask[0]]];
@@ -363,6 +573,19 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
 
 TfLiteStatus EvalAdd(TfLiteContext* ctx, TfLiteNode* node) {
   if (bert::SkipAttentionNode(node)) return kTfLiteOk;
+#ifdef __riscv
+  const int id = Output(*node);
+  if (id < kMaxTensors && plan[id].norm) {
+    const auto& run = *plan[id].norm;
+    const auto* a = micro::GetEvalInput(ctx, node, 0)->data.int8;
+    const auto* b = micro::GetEvalInput(ctx, node, 1)->data.int8;
+    bool done = BertNorm(a, b, run.output, &run.descriptor, run.broadcast,
+                         nullptr, dma_next == &plan[id]);
+    dma_next = done ? plan[id].next : nullptr;
+    for (int i = 1; i <= 10; ++i) plan[Output(run.ops[i].node)].skip = done;
+    if (done) return kTfLiteOk;
+  }
+#endif
   if (node != cls_residual) return add.invoke(ctx, node);
   // The residual is still needed at full length by the V projection.
   auto* rhs = ctx->GetEvalTensor(ctx, node->inputs->data[1]);
@@ -388,6 +611,8 @@ TfLiteStatus PrepareSoftmax(TfLiteContext* ctx, TfLiteNode* node) {
       reference_ops::Softmax(params, shape, zero, shape, result);
       probability[n] = result[0];
     }
+    memset(uniform_row, probability[kTokens], kTokens);
+    memset(uniform_row + kTokens, -128, sizeof(uniform_row) - kTokens);
   }
   return kTfLiteOk;
 }
@@ -431,16 +656,47 @@ TfLiteStatus EvalSoftmax(TfLiteContext* ctx, TfLiteNode* node) {
 }
 }  // namespace
 
+// A gather feeding only the first residual can read embeddings directly
+// into the residual engine. The fallback recomputes the original operators.
+bool tflite::bert::GatherNorm(TfLiteContext* ctx, TfLiteNode* node) {
+#ifdef __riscv
+  const int id = Output(*node);
+  if (id < kMaxTensors && plan[id].norm) {
+    const auto& run = *plan[id].norm;
+    const auto* table = micro::GetEvalInput(ctx, node, 0)->data.int8;
+    const auto* ids = micro::GetEvalInput(ctx, node, 1)->data.i32;
+    const auto* position = micro::GetEvalInput(ctx, &run.ops[0].node, 1)->data.int8;
+    bool done = BertNorm(table, position, run.output, &run.descriptor, false, ids);
+    dma_next = done ? plan[id].next : nullptr;
+    for (int i = 0; i <= 10; ++i) plan[Output(run.ops[i].node)].skip = done;
+    return done;
+  }
+#endif
+  return false;
+}
+
 void tflite::bert::BeginGemm(const TfLiteNode* node) {
   const int id = Output(*node);
-  active_gemm = id < kMaxTensors && plan[id].layout ? &plan[id] : nullptr;
-  if (active_gemm) {
+  active_gemm = id < kMaxTensors ? &plan[id] : nullptr;
+  if (active_gemm && active_gemm->layout) {
     plan[active_gemm->first_copy].skip = false;
     plan[active_gemm->second_copy].skip = false;
   }
 }
 
 void tflite::bert::EndGemm() { active_gemm = nullptr; }
+
+// Consume the handoff before checking parameters, so even a rejected
+// command forces a fresh fence after the software fallback.
+bool tflite::bert::ContinueGemm() {
+  bool owned = active_gemm && active_gemm == dma_next;
+  dma_next = nullptr;
+  return owned;
+}
+
+void tflite::bert::FinishGemmDma() {
+  if (active_gemm) dma_next = active_gemm->next;
+}
 
 int tflite::bert::GemmLayout() { return active_gemm ? active_gemm->layout : 0; }
 
@@ -467,6 +723,7 @@ bool tflite::bert::SkipAttentionNode(const TfLiteNode* node) {
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     memset(plan, 0, sizeof(plan));
+    dma_next = nullptr;
     cls_residual = nullptr;
     active_gemm = nullptr;
     fc = tflite::Register_FULLY_CONNECTED();

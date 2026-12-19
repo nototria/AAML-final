@@ -18,6 +18,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/bert_binary.h"
+#include "bert_norm.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
@@ -248,6 +249,10 @@ TfLiteStatus SquaredDifferenceEval(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 }  // namespace
+
+const uint8_t* bert::SquaredDifferenceTable(const TfLiteNode& node) {
+  return static_cast<const bert::BinaryData<OpData>*>(node.user_data)->table;
+}
 
 TfLiteRegistration Register_SQUARED_DIFFERENCE() {
   return tflite::micro::RegisterOp(

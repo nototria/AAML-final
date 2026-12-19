@@ -1,46 +1,65 @@
 `timescale 1ns / 1ps
 
-// When diff_min == 0, only ties at the maximum survive quantized softmax.
-// The CPU provides the composed score transform and the exact reference
-// probability for each possible number of ties. Padding is never a candidate.
+// Map a complete word each cycle. Only the first byte of the last word
+// is part of the 125-token row. Padding always emits the quantized zero.
 module NpuScores (
     input clk, input rst_n,
     input load, input [6:0] index, input [31:0] data,
     input read, output ready,
-    output reg valid, output [7:0] value
+    output reg valid, output [31:0] value
 );
     reg [31:0] transform [0:63];
     reg [31:0] probability [0:31];
-    reg signed [7:0] score [0:127];
-    reg [6:0] column, ties;
+    reg [31:0] score [0:31];
+    reg [4:0] column, pos;
+    reg [6:0] ties;
     reg signed [7:0] peak;
-    reg [23:0] pending;
-
-    assign ready = !valid && column[1:0] == 0;
-    wire [7:0] x = ready ? data[7:0] : pending[7:0];
-    wire [31:0] mapped = transform[x[7:2]];
-    wire signed [7:0] y = mapped[8*x[1:0] +: 8];
+    reg mapped, flushing;
+    reg signed [7:0] y [0:3];
+    wire signed [7:0] left = y[0] > y[1] ? y[0] : y[1];
+    wire signed [7:0] right = y[2] > y[3] ? y[2] : y[3];
+    wire signed [7:0] best = (&pos) ? y[0] : left > right ? left : right;
+    wire [2:0] count = (&pos) ? 3'd1 :
+        {2'b0,y[0] == best} + {2'b0,y[1] == best} +
+        {2'b0,y[2] == best} + {2'b0,y[3] == best};
     wire [31:0] result = probability[ties[6:2]];
-    assign value = column < 125 && score[column] == peak ?
-                   result[ties[1:0]*8 +: 8] : 8'h80;
+    wire [7:0] prob = result[ties[1:0]*8 +: 8];
+    wire [31:0] current = score[column];
+    assign ready = !valid && !flushing;
+    genvar j;
+    generate for (j=0;j<4;j=j+1) begin : lane
+        wire [7:0] x = data[8*j +: 8];
+        wire [31:0] word = transform[x[7:2]];
+        always @(posedge clk) y[j] <= word[8*x[1:0] +: 8];
+        assign value[8*j +: 8] = (j == 0 || !(&column)) &&
+            current[8*j +: 8] == peak ? prob : 8'h80;
+    end endgenerate
+
     always @(posedge clk) begin
         if (load && !index[6]) transform[index[5:0]] <= data;
         if (load && index[6]) probability[index[4:0]] <= data;
+        mapped <= read;
+        pos <= column;
         if (!rst_n || load) begin
             column <= 0;
             valid <= 0;
-        end else if (valid) begin
-            column <= column + 1'b1;
-            if (&column) valid <= 0;
-        end else if (read || !ready) begin
-            pending <= ready ? data[31:8] : {8'b0,pending[23:8]};
-            score[column] <= y;
-            if (column == 0 || (column < 125 && y > peak)) begin
-                peak <= y;
-                ties <= 1;
-            end else if (column < 125 && y == peak) ties <= ties + 1'b1;
-            column <= column + 1'b1;
-            if (&column) valid <= 1;
+            flushing <= 0;
+            mapped <= 0;
+        end else begin
+            if (valid || read) column <= column + 1'b1;
+            if (read && &column) flushing <= 1;
+            if (valid && &column) valid <= 0;
+            if (mapped) begin
+                score[pos] <= {y[3],y[2],y[1],y[0]};
+                if (pos == 0 || best > peak) begin
+                    peak <= best;
+                    ties <= {4'd0,count};
+                end else if (best == peak) ties <= ties + {4'd0,count};
+                if (&pos) begin
+                    flushing <= 0;
+                    valid <= 1;
+                end
+            end
         end
     end
 endmodule

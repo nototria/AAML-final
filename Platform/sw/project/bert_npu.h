@@ -12,10 +12,10 @@
 // to DDR and drops both clean ways before the NPU takes ownership. No CPU
 // accesses to tensors are issued until the last AXI write response arrives.
 inline void BertOperands(const void* a, const void* b, void* out,
-                         const void* params) {
+                         const void* params, bool chained = false) {
   cfu_op0_hw(8, a, b);
   cfu_op0_hw(9, out, params);
-  __asm__ volatile(".word 0x0000100f" ::: "memory");
+  if (!chained) __asm__ volatile(".word 0x0000100f" ::: "memory");
 }
 
 inline bool BertAligned(const void* a, const void* b, const void* c,
@@ -25,12 +25,18 @@ inline bool BertAligned(const void* a, const void* b, const void* c,
           3) == 0;
 }
 
-inline bool BertTable(const uint8_t* table, const uint8_t* a, const uint8_t* b,
-                      uint8_t* out, int mode, int rows) {
-  if (rows != 125 || mode < 0 || mode > 3 || !BertAligned(a, b, out, table))
-    return false;
-  BertOperands(a, b, out, table);
-  return cfu_op0_hw(13, mode, 0) == 0;
+inline bool BertNorm(const int8_t* a, const int8_t* b, int8_t* out,
+                     const void* descriptor, bool broadcast,
+                     const int32_t* ids = nullptr, bool owned = false) {
+  if (!BertAligned(a, b, out, descriptor)) return false;
+  if (ids) {
+    for (int i = 0; i < 125; ++i) {
+      if (uint32_t(ids[i]) >= 30522) return false;
+      cfu_op0_hw(14, i, ids[i]);
+    }
+  }
+  BertOperands(a, b, out, descriptor, owned);
+  return cfu_op0_hw(13, ids ? 2 : int(broadcast), 0) == 0;
 }
 
 inline bool BertScores(const uint8_t* input, const int8_t* lookup,
@@ -40,15 +46,11 @@ inline bool BertScores(const uint8_t* input, const int8_t* lookup,
   return cfu_op0_hw(15, 0, 0) == 0;
 }
 
-inline bool BertRowSums(const int8_t* input, int32_t* sums, int rows) {
-  if (rows != 125 || !BertAligned(input, sums, nullptr, nullptr)) return false;
-  BertOperands(input, nullptr, sums, nullptr);
-  return cfu_op0_hw(14, 0, 0) == 0;
-}
-
 inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
                      int cols, const int8_t* a, const int8_t* weights,
-                     const int32_t* bias, int8_t* out, int layout = 0) {
+                     const int32_t* bias, int8_t* out, int layout = 0,
+                     bool chained = false) {
+  bool owned = tflite::bert::ContinueGemm();
   if (rows < 1 || rows > 128 || depth < 64 || depth > 2048 || depth % 4 ||
       cols < 1 || cols > 2048 || p.output_shift > 0 || p.output_shift < -31)
     return false;
@@ -70,6 +72,8 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
     memcpy(padded_weights, weights, cols * depth);
     weights = padded_weights;
     dest = padded_result;
+    owned = false;
+    chained = false;
   }
   if (!BertAligned(a, weights, dest, bias)) return false;
   unsigned offsets = uint8_t(p.input_offset) |
@@ -77,11 +81,15 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
                      (uint8_t(p.output_offset) << 16);
   unsigned limits = -p.output_shift | (uint8_t(p.quantized_activation_min) << 8) |
                     (uint8_t(p.quantized_activation_max) << 16);
-  cfu_op0_hw(10, offsets, p.output_multiplier);
-  cfu_op0_hw(11, limits, layout);
-  BertOperands(a, weights, dest, bias);
+  if (!chained) {
+    cfu_op0_hw(10, offsets, p.output_multiplier);
+    cfu_op0_hw(11, limits, layout);
+  }
+  BertOperands(a, weights, dest, bias, chained || owned);
   if (cfu_op0_hw(12, (rows << 16) | depth, width) != 0) return false;
-  if (dest != out) {
+  if (dest == out) {
+    tflite::bert::FinishGemmDma();
+  } else {
     for (int r = 0; r < rows; ++r)
       memcpy(out + r * cols, dest + r * width, cols);
   }

@@ -16,9 +16,8 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/reference/reduce.h"
 
 #include <algorithm>
-#ifdef __riscv
-#include "bert_npu.h"
-#endif
+#include "bert_attention.h"
+#include "bert_norm.h"
 
 #include "tensorflow/lite/c/builtin_op_data.h"
 #include "tensorflow/lite/c/common.h"
@@ -100,7 +99,12 @@ TfLiteStatus PrepareMean(TfLiteContext* context, TfLiteNode* node) {
 
 }  // namespace
 
+const int32_t* bert::MeanLimits(const TfLiteNode& node) {
+  return static_cast<const RowMeanData*>(node.user_data)->lower_bounds;
+}
+
 TfLiteStatus EvalMean(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   auto* data = static_cast<RowMeanData*>(node->user_data);
   const auto* input = micro::GetEvalInput(context, node, 0);
   const auto* axis = micro::GetEvalInput(context, node, 1);
@@ -114,15 +118,10 @@ TfLiteStatus EvalMean(TfLiteContext* context, TfLiteNode* node) {
   auto* sums = static_cast<int32_t*>(
       context->GetScratchBuffer(context, data->params.temp_buffer_idx));
   const int8_t* x = input->data.int8;
-#ifdef __riscv
-  if (rows != 125 || !BertRowSums(x, sums, rows))
-#endif
-  {
-    for (int r = 0; r < rows; ++r) {
-      int32_t sum = 0;
-      for (int c = 0; c < kWidth; ++c) sum += x[r * kWidth + c];
-      sums[r] = sum;
-    }
+  for (int r = 0; r < rows; ++r) {
+    int32_t sum = 0;
+    for (int c = 0; c < kWidth; ++c) sum += x[r * kWidth + c];
+    sums[r] = sum;
   }
   for (int r = 0; r < rows; ++r) {
     const auto* bounds = data->lower_bounds;

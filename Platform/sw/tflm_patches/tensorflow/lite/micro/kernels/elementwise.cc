@@ -15,6 +15,9 @@ limitations under the License.
 
 #include <cmath>
 
+#include "bert_attention.h"
+#include "bert_norm.h"
+
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -365,6 +368,7 @@ int8_t LookupRsqrt(TfLiteContext*, TfLiteNode* node, int8_t i) {
 }
 
 TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
   TfLiteType type = op_data->input_type;
   switch (type) {
@@ -448,4 +452,11 @@ TfLiteRegistration Register_LOGICAL_NOT() {
 
 }  // namespace micro
 }  // namespace ops
+
+const int8_t* bert::InverseRootTable(const TfLiteNode& node) {
+  using ops::micro::elementwise::OpDataAbsRsqrt;
+  const auto* data = static_cast<const OpDataAbsRsqrt*>(node.user_data);
+  return data->input_offset == -128 ? data->rsqrt_table : nullptr;
+}
+
 }  // namespace tflite

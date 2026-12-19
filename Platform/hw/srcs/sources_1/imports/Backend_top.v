@@ -315,6 +315,8 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
 );
 
+wire [1:0] id_fwd1_sel, id_fwd2_sel;
+
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
     .is_impl_i        (is_impl), .pc_valid_i       (ID_pc_valid_out), .inst_i           (ID_inst_out),
@@ -329,8 +331,8 @@ Exec m_EX(
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
-    .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
-    .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .fwd1_sel_i       (id_fwd1_sel), .fwd2_sel_i  (id_fwd2_sel),
+    .MEM_fwd_data_i   (MEM_result), .wb_data_i    (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -391,13 +393,8 @@ wire [31:0] MEM_mem_addr, MEM_mem_data_wr, MEM_inst, MEM_rb_data;
 wire [ 3:0] MEM_mem_mask;
 wire        MEM_mem_cacheable;
 
-// RAS timing fix: whether decode_rs1 is safe to trust as already-correct in
-// ID's raw (unforwarded) regfile read. Only EX and MEM producers are
-// hazards -- ForwardUnit.v's own header comment documents that the register
-// file's negedge write (Register.v) gives WB->ID write-through for free, so
-// a producer currently in WB has already committed by the time this same
-// cycle's combinational read is captured at the next posedge (matches why
-// ID_reads_pending_load above never checks WB_rd either).
+// EX and MEM producers still need forwarding. Register.v bypasses
+// the current WB value to both ID ports, including the JALR source.
 wire id_rs1_hazard = (decode_rs1 != 5'd0) &
     ((EX_reg_wr_en_out & (decode_rs1 == EX_rd_out)) |
      (MEM_reg_wr_en    & (decode_rs1 == MEM_rd)));
@@ -682,6 +679,21 @@ wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+
+// Resolve dependencies in ID for the cycle when this instruction enters
+// EX. Mirror the EX/MEM register's hold, clear and pending-buffer drain
+// cases. The always-enabled WB register qualifies writes in Writeback.v.
+wire [4:0] next_mem_rd = !MEM_en ? MEM_rd :
+                         buffer_valid ? pending_rd : EX_rd_out;
+wire next_mem_write = !MEM_en ? MEM_reg_wr_en :
+                      !MEM_clear && (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en);
+wire next_wb_write = wb_reg_wr_en && wb_pc_valid && wb_is_impl;
+ForwardUnit m_Forward (
+    .EX_rs1(decode_rs1), .EX_rs2(decode_rs2), .EX_rs3(decode_rs3),
+    .MEM_rd(next_mem_rd), .MEM_reg_wr_en(next_mem_write),
+    .WB_rd(wb_rd), .WB_reg_wr_en(next_wb_write),
+    .EX_fwd_sel1(id_fwd1_sel), .EX_fwd_sel2(id_fwd2_sel)
+);
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),

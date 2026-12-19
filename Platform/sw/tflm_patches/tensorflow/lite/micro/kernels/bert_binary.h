@@ -1,6 +1,7 @@
 #ifndef TENSORFLOW_LITE_MICRO_KERNELS_BERT_BINARY_H_
 #define TENSORFLOW_LITE_MICRO_KERNELS_BERT_BINARY_H_
 
+#include "bert_attention.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_context.h"
@@ -103,13 +104,6 @@ inline bool EvalTable(const uint8_t* table, const TfLiteEvalTensor* input1,
   } else {
     return false;
   }
-#ifdef __riscv
-  if (rows == 125 && width == 512 && mode != kMatrixChannel &&
-      BertTable(table, a, b, out, mode, rows)) {
-    return true;
-  }
-#endif
-
   for (int r = 0; r < rows; ++r) {
     if (mode == kRowMatrix || mode == kRowChannel) {
       const uint8_t* lookup = table + (a[r] << 8);
@@ -127,6 +121,7 @@ inline bool EvalTable(const uint8_t* table, const TfLiteEvalTensor* input1,
 template <typename Params>
 bool EvalBinary(TfLiteNode* node, const TfLiteEvalTensor* input1,
                 const TfLiteEvalTensor* input2, TfLiteEvalTensor* output) {
+  if (SkipAttentionNode(node)) return true;
   if (output->type != kTfLiteInt8) return false;
   const auto* data = static_cast<BinaryData<Params>*>(node->user_data);
   return EvalTable(data->table, input1, input2, output, data->scalar);

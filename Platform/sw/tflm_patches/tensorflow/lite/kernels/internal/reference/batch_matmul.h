@@ -243,6 +243,10 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   bool interleave = sizeof(T) == 1 && bert::GemmLayout() == 4 &&
                     batch_dim0 == 1 && batch_dim1 == 1 && batch_dim2 == 8 &&
                     lhs_rows == 64;
+  // All heads in this invocation share the same quantization and layout.
+  // One fence hands the entire batch to the NPU. Renew the handoff if the
+  // CPU touches a tensor in a padding copy or a reference fallback.
+  bool chained = false;
 #endif
   for (int b0 = 0; b0 < batch_dim0; ++b0) {
     const T* lhs_ptr0 = lhs_data + (b0 * lhs_ext0);
@@ -266,9 +270,11 @@ inline void BatchMatMul(const FullyConnectedParams& params,
             BertGemm(params, rhs_cols, accum_depth, lhs_rows,
                      reinterpret_cast<const int8_t*>(rhs_ptr2),
                      reinterpret_cast<const int8_t*>(lhs_ptr2), nullptr,
-                     dest, interleave ? 4 : 0)) {
+                     dest, interleave ? 4 : 0, chained)) {
+          chained = (lhs_rows % 4 == 0);
           continue;
         }
+        chained = false;
 #endif
         for (int j = 0; j < rhs_cols; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {

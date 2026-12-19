@@ -64,11 +64,9 @@ module Exec(
     ,input wire fetch_invalid_i
 
     // forwarding
-    ,input [4:0]  MEM_rd_i
-    ,input        MEM_reg_wr_en_i
+    ,input [1:0]  fwd1_sel_i
+    ,input [1:0]  fwd2_sel_i
     ,input [31:0] MEM_fwd_data_i
-    ,input [4:0] WB_rd_i
-    ,input WB_reg_wr_en_i
     ,input [31:0] wb_data_i
 //=================================
     // output
@@ -205,15 +203,19 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+// Forwarding selectors travel with their source operands. A bubble
+// selects the cleared register operands. Multi-cycle operations capture
+// the selected data once, before MEM and WB can advance again.
+reg [1:0] EX_fwd1_sel, EX_fwd2_sel;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        EX_fwd1_sel <= 2'd1;
+        EX_fwd2_sel <= 2'd1;
+    end else if (en) begin
+        EX_fwd1_sel <= clear ? 2'd1 : fwd1_sel_i;
+        EX_fwd2_sel <= clear ? 2'd1 : fwd2_sel_i;
+    end
+end
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
@@ -313,13 +315,15 @@ wire mem_is_sw_w = (mem_ctrl_o[2:0] == 3'b100) & mem_wr_en_o & mem_req_o;
 
 assign mem_addr_o = reg_fwd_data1_o + imm_o;
 
-// Cacheable-address classification, moved here from MEM.v: same range check
-// mmu.v's d_cachable uses (mmu.v:3-4,76), duplicated as a plain combinational
-// function of mem_addr_o so MEM.v no longer has to re-derive it after the
-// address arrives one stage later.
+// Classify the direct D-cache path before registering the address. Only
+// plain cacheable loads and stores that fit the existing fast-path masks
+// may bypass the LSU. Halfword accesses at offset 1 still fit one word.
 localparam [31:0] D_ADDR_MIN = 32'h6000_0000;
 localparam [31:0] D_ADDR_MAX = 32'hFFFF_FFFF;
-assign mem_cacheable_o = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX);
+wire split_half = (mem_addr_o[1:0] == 2'b11) && (mem_ctrl_o[2:0] == 3'b010);
+wire unaligned_word = (mem_addr_o[1:0] != 2'b00) && (mem_ctrl_o[2:0] == 3'b100);
+assign mem_cacheable_o = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX)
+                      && (mem_rd_en_o || mem_wr_en_o) && !split_half && !unaligned_word;
 
 reg [31:0] mem_data_wr_r;
 reg [ 3:0] mem_mask_r;
@@ -396,8 +400,9 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    // Branches resolve on the first EX cycle, before any operand hold.
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );
