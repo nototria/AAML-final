@@ -36,35 +36,22 @@ module data_block32B(
     // parameter definition //
     wire [7:0] word_ena = (1 << word_offset);
     wire [31:0] word_o [0:7];
-    reg  [3:0] wea [0:7];
-    reg [31:0] data_i[0:7];
-    
-    // write policy //
-    integer i;
-    always@(*)begin
-        for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
-            else if(mem_wr)begin
-                wea[i] = 4'hf;
-                data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
-            else begin
-            wea[i] = 4'b0000;
-            data_i[i] = 32'h00000000; end
-        end 
-    end    
-
+    // The cache selects either a refill or a CPU write. The late
+    // store-hit signal needs to drive only the byte enables. Data can
+    // reach each BRAM independently of the tag comparison.
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
+            wire [3:0] wea = mem_wr ? 4'hf :
+                             cpu_wr && word_ena[j] ? mask : 4'h0;
+            wire [31:0] data_i = mem_wr ? mem_data_i[32*j +: 32] : cpu_data_i;
             SDPBRAMD #(
                 .ADDR_WIDTH(9)
             ) b (
                 .clk(clk), 
-                .we(wea[j]), 
+                .we(wea),
                 .waddr(index), 
-                .din(data_i[j]), 
+                .din(data_i),
                 .raddr(index), 
                 .dout(word_o[j])
             );

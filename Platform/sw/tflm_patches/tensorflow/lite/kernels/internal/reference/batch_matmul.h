@@ -247,6 +247,8 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   // One fence hands the entire batch to the NPU. Renew the handoff if the
   // CPU touches a tensor in a padding copy or a reference fallback.
   bool chained = false;
+  const uint8_t uniform = bert::UniformHeads();
+  const uint32_t range = bert::UniformRange();
 #endif
   for (int b0 = 0; b0 < batch_dim0; ++b0) {
     const T* lhs_ptr0 = lhs_data + (b0 * lhs_ext0);
@@ -261,22 +263,31 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                      ((b0 * batch_dim1 * batch_dim2) + b1 * batch_dim2 + b2) *
                          lhs_rows * rhs_cols;
 
+        int product_rows = rhs_cols;
 #ifdef __riscv
+        // A certified head needs no Q*K. P*V uses one exact uniform
+        // probability row and repeats its output at the 512-byte stride.
+        const bool tied = uniform && ((uniform >> b2) & 1);
+        if (tied) {
+          if (!interleave) continue;
+          rhs_ptr2 = reinterpret_cast<const T*>(bert::UniformRow());
+          product_rows = 1;
+        }
         // Eval passes B first and A second for the column-major reference
         // implementation. Our engine consumes rows of A and transposed B.
         auto* dest = interleave ? bert::GemmDestination() + b2 * 64
                                 : reinterpret_cast<int8_t*>(out_ptr);
         if (sizeof(T) == 1 &&
-            BertGemm(params, rhs_cols, accum_depth, lhs_rows,
+            BertGemm(params, product_rows, accum_depth, lhs_rows,
                      reinterpret_cast<const int8_t*>(rhs_ptr2),
                      reinterpret_cast<const int8_t*>(lhs_ptr2), nullptr,
-                     dest, interleave ? 4 : 0, chained)) {
+                     dest, interleave ? 4 : 0, chained, tied, range, b2)) {
           chained = (lhs_rows % 4 == 0);
           continue;
         }
         chained = false;
 #endif
-        for (int j = 0; j < rhs_cols; ++j) {
+        for (int j = 0; j < product_rows; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {
             AccumT total = 0;
             for (int k = 0; k < accum_depth; ++k) {
@@ -296,7 +307,7 @@ inline void BatchMatMul(const FullyConnectedParams& params,
 #ifdef __riscv
         if (interleave) {
           for (int j = 0; j < rhs_cols; ++j)
-            memcpy(dest + j * 512, out_ptr + j * 64, 64);
+            memcpy(dest + j * 512, out_ptr + (tied ? 0 : j * 64), 64);
         }
 #endif
       }

@@ -22,41 +22,42 @@ During `AllocateTensors`, the following work happens once per evaluation, before
 - The final slice selects token zero. After verifying that the intervening operations act independently on each token, the last residual, normalization and feedforward operations use only that token.
 - The planner sizes padded intermediate tensors. Two static buffers hold the packed projections and a third holds softmax probabilities. V uses contiguous token vectors. Q and K use contiguous 64-channel vectors. Padded keys are excluded from softmax and padded probabilities represent zero.
 - Prepare also checks the residual and LayerNorm chains. Each matching chain gets a descriptor with signed mean thresholds, scalar rounding parameters, a squared-difference table and a gain table indexed by the actual distinct channel scales. ADD and SUB store the two terms of the final product independently. Hardware adds these signed terms before applying the reference rounding steps.
+- Each eligible pair of feedforward layers has the shape 512 → 2,048 → 512. Prepare checks that the expansion has one consumer, that a residual connection keeps its input live and that the intermediate INT8 zero point is −128. It copies the projection weights into 16-output panels in an 8 MiB buffer. The original weights remain available for the reference path.
 
 During `Invoke`, the remaining attention blocks combine their score transforms with the current mask. Hardware softmax requires a uniform quantized mask and a softmax difference cutoff of zero. A column-dependent mask uses the exact software path. The implementation does not reuse input-dependent state across samples.
+
+For a uniform mask, the two dynamic blocks use an additional per-head test. Prepare finds the contiguous interval of Q × Kᵀ bytes around the quantized zero that map to one scaled score. It inverts the original rounding function by binary search to find a safe bound on the integer dot product. A proven tie lets P × V reuse one probability row. All other heads keep their full computation.
 
 ## Hardware
 
 The CPU dispatches blocking CUSTOM-0 instructions through `sw/project/bert_npu.h`. The register file writes on the rising edge and forwards writeback to both decode operands. This gives the JALR address calculation a full clock period. The CPU determines forwarding dependencies at decode and checks the cache address range in execute. A 17-entry instruction FIFO provides 16 usable slots and one spare slot for writes that will be discarded.
 
-The existing `fence.i` writeback walk now invalidates both ways once the set is clean. One fence covers every head of a batch multiplication. The planner also links adjacent hardware kernels when the CPU leaves all tensor data untouched. A failed dispatch or CPU padding copy requires a fresh fence. A trace of the public cases counted 16 fences per inference, down from 65 with batching alone. Each command waits for the last AXI write response.
+The cache reads a second copy of each way’s tag using the execute-stage index. An explicit bypass handles a concurrent tag update. This shortens the hit decision that admits the next memory instruction. Late store-hit signals drive only the RAM byte enables.
 
-- `NPU.v` can keep four ordered 32-bit AXI read bursts outstanding. Each burst carries at most 256 words and stays within a 4 KiB page. Alternating output buffers overlap writeback with computation. The first residual reads token embeddings directly from the table using the current input IDs.
-- `NpuArray.v` broadcasts four centered weights to 128 rows per cycle. For 110 rows, each DSP multiplies a packed pair of raw signed activations by a shared weight. Each individual product fits in 16 signed bits. A negative low product borrows one from the high product, so the unpacker adds that bit back. Fabric multipliers handle the other 18 rows. The 27-bit row sum covers the full depth of 2,048. A shared 32-bit correction adds the bias and input offset times the centered weight sum. Each completed column drains through the two-stage TFLM rounding and saturation logic.
+The existing `fence.i` writeback walk now invalidates both ways once the set is clean. One fence covers every head of a batch multiplication. The planner also links adjacent hardware kernels when the CPU leaves all tensor data untouched. A failed dispatch or CPU padding copy requires a fresh fence. Each command waits for the last AXI write response.
+
+- `NPU.v` allows up to four outstanding reads for dense transfers and six for compacted projection weights on the 32-bit AXI interface. Each burst carries at most 256 words and stays within a 4 KiB page. Alternating output buffers overlap writeback with computation. The first residual reads token embeddings directly from the table using the current input IDs.
+- `NpuArray.v` broadcasts four centered weights to 128 rows per cycle. For 110 rows, each DSP multiplies a packed pair of raw signed activations by a shared weight. Each individual product fits in 16 signed bits. A negative low product borrows one from the high product, so the unpacker adds that bit back. Fabric multipliers handle the other 18 rows. The 27-bit row sum covers the full depth of 2,048. A shared 32-bit correction adds the bias and input offset times the centered weight sum. Groups of eight activation banks have local read and write address registers. Each completed column drains through the two-stage TFLM rounding and saturation logic.
+- `NpuFfn.v` packs an expansion column into the next free location and advances only when some valid token differs from the zero point. The first 1,536 active columns fit above the input in the activation banks. For denser inputs, the engine temporarily stores the rest in the idle LayerNorm table. Once expansion finishes it moves them to the released input space. No intermediate activation goes to DDR.
+- The projection reads only active weight stripes. A list of contiguous runs combines reads into bursts, and two 16-output panels alternate in the 64 KiB LayerNorm table. Four banks supply four active weights per cycle. An empty list produces the bias alone. If either command fails, software recomputes both layers from the preserved input.
+- `NpuBound.v` accumulates squared lengths as Q and K arrive. For each head the Cauchy–Schwarz inequality bounds every squared dot product by the product of the two largest squared lengths, one from Q and one from K. A passing head skips Q × Kᵀ entirely. A second check on the computed tile can still prove uniformity before writeback. Both checks ignore padded rows and keys.
 - `NpuNorm.v` combines eleven operations from the residual ADD to the final LayerNorm ADD. It pipelines the residual, squared difference and affine transform for three consecutive rows. Each mean uses eight binary-search decisions on the prepared thresholds. The input memories alternate between two eight-row banks so that the next tile can load during computation.
 - `NpuScores.v` maps four scores at once and counts ties at the maximum over 125 valid keys. When the difference cutoff is zero, all smaller scores have zero probability. The tie count selects a probability generated by the original softmax.
 
-## Evaluation
+## Validation
 
-The Arty A7-100T passed all five public cases and all ten output checks at 70 MHz. Each logit used the provided absolute tolerance of 0.0001.
+The accelerator was simulated with the same five public inputs, AXI testbench configurations and random seeds as commit `6d0bc84`. These counts cover accelerator execution only. They exclude the CPU and do not determine board latency or timing closure.
 
-| Public case | Invoke cycles | Time (ms) |
-| --- | ---: | ---: |
-| 0 | 10,450,610 | 149.294 |
-| 1 | 10,444,660 | 149.209 |
-| 2 | 10,447,971 | 149.257 |
-| 3 | 10,452,172 | 149.317 |
-| 4 | 10,467,982 | 149.543 |
-| **Total** | **52,263,395** | **746.620** |
+| Simulated AXI responses | Previous cycles | New cycles | Reduction |
+| --- | ---: | ---: | ---: |
+| Ideal | 42,249,190 | 31,788,733 | 24.8% |
+| Random stalls | 54,741,561 | 40,784,968 | 25.5% |
+| Delayed, address before data | 56,023,721 | 41,674,280 | 25.6% |
 
-A second upload passed all five cases in 52,262,951 cycles (746.614 ms). The basic platform menu passed all 32 checks on both runs.
+Across the five public inputs, 53,139 of 81,920 feedforward channels were at the zero point for every valid token. Skipping their projection weights avoided 27,207,168 bytes of reads. The uniformity tests identified 61 of 80 dynamic attention heads. The norm bound proved 29 in advance and the tile check identified another 32.
 
-At the same clock, the first version of the four-weight design took 818.658 ms. Sharing the softmax row and using the pooler lookup table reduced this to 765.533 ms. Sharing cache fences between adjacent kernels produced the final result above.
+Both logits were bit-exact against the reference on the five public inputs and 139 generated inputs. This comparison covered the native host, the TFLM and RTL simulation, and the forced fallback. The linked RISC-V binary also passed all ten public logit checks using Unicorn and the Verilated NPU.
 
-The dense fully connected layers read 22,283,264 INT8 weights per input before padding. At four bytes per cycle and 70 MHz, the five weight streams alone require at least 397.915 ms. This estimate assumes uninterrupted reads and excludes other memory traffic.
+The RTL tests included 236 standalone matrix and score cases and 224 feedforward cases, including empty and fully active inputs. Nine end-to-end runs injected 72 AXI errors into paired feedforward operations. All retries produced the reference logits. The CPU and cache passed a separate integrated test with two consecutive matrix commands.
 
-The new implementation reduced five-sample inference time by 65.8% from the earlier dual-product design (142,014,333 cycles at 65 MHz). The first run was 5,423× faster than the software-only result in the specification (263,170,316,212 cycles at 65 MHz). The comparison excludes upload and one-time preparation. The course SIMD baseline time is unpublished.
-
-Vivado 2025.1 reported 51,116 LUTs, 54,873 registers, 130.5 BRAM tiles and 239 DSPs for the full routed design. Worst setup, hold and pulse-width slacks were +0.141 ns, +0.005 ns and +0.206 ns. Vivado also reported `TIMING-6` clock relationship and `BD 41-2383` logic port width warnings in the supplied platform. The clock constraints and block design are unchanged.
-
-The accelerator accounts for 22,131 LUTs, 25,909 registers, 44 RAMB36 blocks, 135 RAMB18 blocks and 235 DSPs. The standalone RTL regression covered 236 matrix and score cases. Verilator ran 16,992 matrix commands, 2,160 fused normalization commands, 288 softmax commands and 18,000 token index commands across five public and 139 generated inputs. The simulated accelerator, native host code and forced fallback each matched both reference logits bit for bit on all 144 inputs.
+The clock setting is 70 MHz. The earlier release at `6d0bc84` passed all five board checks in 52,263,395 cycles (746.620 ms). This revision still requires Vivado place and route, a nonnegative timing report and a new board run.

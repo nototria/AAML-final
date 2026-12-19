@@ -557,6 +557,42 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 
 }  // namespace
 
+#ifdef __riscv
+// Find the maximal interval about dot=0 mapping to a single MUL byte.
+// First walk the contiguous constant part of its prepared table. Then
+// invert the monotone BMM requantizer using the kernel's own rounding.
+uint64_t bert::ScoreLimit(const TfLiteNode& node, const uint8_t* scale,
+                          int q_zero, int k_zero, uint32_t* range) {
+  const auto& q = *static_cast<const OpData*>(node.user_data)->quantization;
+  if (q.lhs_zero_point != q_zero || q.rhs_zero_point != k_zero ||
+      q.output_shift > 0 || q.output_shift < -31 || q.output_multiplier < 0)
+    return 0;
+  int lo = q.output_zero_point, hi = lo;
+  const uint8_t center = scale[uint8_t(lo)];
+  while (lo > -128 && scale[uint8_t(lo - 1)] == center) --lo;
+  while (hi < 127 && scale[uint8_t(hi + 1)] == center) ++hi;
+  // Even if Cauchy-Schwarz fails, the GEMM may prove every Q*K byte
+  // is in this same interval. Enable the tile test with bit 13.
+  *range = (1u << 13) | (uint32_t(uint8_t(lo)) << 16) |
+           (uint32_t(uint8_t(hi)) << 24);
+  auto quantize = [&](int32_t dot) {
+    int32_t x = MultiplyByQuantizedMultiplier(
+        dot, q.output_multiplier, q.output_shift) + q.output_zero_point;
+    return std::min(q.output_activation_max, std::max(q.output_activation_min, x));
+  };
+  int safe = 0, unsafe = 64 * 255 * 255 + 1;
+  while (unsafe > safe + 1) {
+    int d = (safe + unsafe) / 2;
+    if (quantize(-d) >= lo && quantize(d) <= hi)
+      safe = d;
+    else
+      unsafe = d;
+  }
+  // The dot is integral. A strict bound of (safe+1)^2 is sufficient.
+  return uint64_t(unsafe) * unsafe - 1;
+}
+#endif
+
 TfLiteRegistration Register_BATCH_MATMUL() {
   return tflite::micro::RegisterOp(BatchMatMulInit, BatchMatMulPrepare,
                                    BatchMatMulEval);

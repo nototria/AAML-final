@@ -10,6 +10,7 @@
 #include "tensorflow/lite/kernels/internal/reference/softmax.h"
 #include "tensorflow/lite/micro/kernels/add.h"
 #include "tensorflow/lite/micro/kernels/bert_binary.h"
+#include "tensorflow/lite/micro/kernels/fully_connected.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/mul.h"
 
@@ -21,9 +22,19 @@ using namespace tflite;
 
 constexpr int kTokens = 125;
 constexpr int kMaxTensors = 512;
+struct FfnRun;
 struct NormRun;
+struct HeadPlan {
+  const TfLiteEvalTensor* mask;
+  uint64_t limit;
+  uint32_t range;
+  int q, k;
+  bool uniform;
+  uint8_t skip;
+};
 struct TensorPlan {
   NormRun* norm;
+  FfnRun* ffn;
   TensorPlan* next;
   int last_reader;
   int consumers;
@@ -36,6 +47,7 @@ struct TensorPlan {
   int layout;
   int first_copy;
   int second_copy;
+  HeadPlan* heads;
 };
 TensorPlan plan[kMaxTensors];
 TensorPlan* active_gemm;
@@ -374,6 +386,81 @@ void PlanNorms(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
     i += 10;
   }
 }
+
+// The residual also reads the first FC's input, keeping it live while the
+// second FC runs. A failed pair can therefore replay both ordinary kernels.
+struct FfnRun {
+  Block block;
+  int rows;
+  const int8_t* weights;
+  FullyConnectedParams expand, project;
+};
+
+void PlanFfn(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
+  static FfnRun runs[8];
+  alignas(1024) static int8_t weights[8][512 * 2048];
+  int n = 0;
+  for (int i = 0; i + 2 < count && n < 8; ++i) {
+    Block b{ops + i, tensors};
+    if (b.Code(0) != BuiltinOperator_FULLY_CONNECTED ||
+        b.Code(1) != BuiltinOperator_FULLY_CONNECTED ||
+        b.Code(2) != BuiltinOperator_ADD ||
+        b.ops[0].node.inputs->size != 3 || b.ops[1].node.inputs->size != 3 ||
+        b.In(0, 2) < 0 || b.In(1, 2) < 0 ||
+        b.In(1) != b.Out(0) || plan[b.Out(0)].consumers != 1 ||
+        b.In(2) != b.Out(1) || b.In(2, 1) != b.In(0)) continue;
+    const auto& x = tensors[b.In(0)];
+    int rows = HasShape(x, {1, 1, 512}) ? 1 : kTokens;
+    if (x.type != kTfLiteInt8 || !HasShape(x, {1, rows, 512}) ||
+        b.Tensor(0).type != kTfLiteInt8 || b.Tensor(1).type != kTfLiteInt8 ||
+        !HasShape(b.Tensor(0), {1, rows, 2048}) ||
+        !HasShape(b.Tensor(1), {1, rows, 512})) continue;
+    auto valid_fc = [&](int j, int in, int out) {
+      const auto& w = tensors[b.In(j, 1)];
+      const auto& bias = tensors[b.In(j, 2)];
+      return w.type == kTfLiteInt8 && w.data.int8 && HasShape(w, {out, in}) &&
+             bias.type == kTfLiteInt32 && bias.data.i32 && HasShape(bias, {out});
+    };
+    if (!valid_fc(0, 512, 2048) || !valid_fc(1, 2048, 512)) continue;
+    auto params = [&](int j) {
+      return FullyConnectedParamsQuantized(
+          *static_cast<const OpDataFullyConnected*>(b.ops[j].node.user_data));
+    };
+    auto expand = params(0), project = params(1);
+    if (expand.output_offset != -128 || project.input_offset != 128 ||
+        project.weights_offset != 0) continue;
+
+    // A run of active K indices fetches contiguous 16-byte output stripes.
+    // Transpose in small blocks to keep the destination in the data cache.
+    const auto* src = tensors[b.In(1, 1)].data.int8;
+    for (int tile = 0; tile < 32; ++tile) {
+      for (int k = 0; k < 2048; k += 16) {
+        auto* dst = weights[n] + (tile * 2048 + k) * 16;
+        for (int c = 0; c < 16; ++c) {
+          const auto* row = src + (tile * 16 + c) * 2048 + k;
+          for (int j = 0; j < 16; ++j) dst[j * 16 + c] = row[j];
+        }
+      }
+    }
+    runs[n] = {b, rows, weights[n], expand, project};
+    plan[b.Out(0)].ffn = &runs[n++];
+  }
+}
+
+bool RunFfn(const FfnRun& run) {
+  // A burst covering 32 consecutive K stripes must stay inside a 4 KiB page.
+  if (reinterpret_cast<uintptr_t>(run.weights) & 1023) return false;
+  const auto& b = run.block;
+  auto* hidden = b.Tensor(0).data.int8;
+  // Layout 5 keeps the entire hidden tensor on chip. Neither command
+  // transfers it to or from DDR. Always submit the pair consecutively.
+  if (!BertGemm(run.expand, run.rows, 512, 2048, b.tensors[b.In(0)].data.int8,
+                b.tensors[b.In(0, 1)].data.int8, b.tensors[b.In(0, 2)].data.i32,
+                hidden, 5)) return false;
+  bert::BeginGemm(&b.ops[1].node);
+  return BertGemm(run.project, run.rows, 2048, 512, hidden, run.weights,
+                  b.tensors[b.In(1, 2)].data.i32, b.Tensor(1).data.int8, 6);
+}
 #endif
 
 // The arena planner sizes activation buffers from EvalTensor dimensions
@@ -439,6 +526,20 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
         plan[b.Out(7)].fused = plan[b.Out(10)].fused = b.ops + 7;
 #ifdef __riscv
         b.Tensor(10).data.int8 = probabilities;
+        auto fc_zero = [&](int j) {
+          const auto* p = static_cast<const OpDataFullyConnected*>(b.ops[j].node.user_data);
+          return p->output_zero_point;
+        };
+        uint32_t range;
+        uint64_t limit = bert::ScoreLimit(
+            b.ops[6].node, Data<OpDataMul>(b.ops[7]).table, fc_zero(3),
+            fc_zero(0), &range);
+        if (limit) {
+          auto* h = static_cast<HeadPlan*>(ctx->AllocatePersistentBuffer(ctx, sizeof(HeadPlan)));
+          TF_LITE_ENSURE(ctx, h);
+          *h = {&b.tensors[b.In(8, 1)], limit, range, b.Out(5), b.Out(2), false, 0};
+          plan[b.Out(6)].heads = plan[b.Out(7)].heads = plan[b.Out(14)].heads = h;
+        }
 #endif
         plan[b.Out(8)].skip = plan[b.Out(9)].skip = true;
         b.RouteGemm(0, 3);  // K
@@ -481,6 +582,7 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
   }
 #ifdef __riscv
   PlanNorms(ops, allocations->tensors, count);
+  PlanFfn(ops, allocations->tensors, count);
   // Consecutive NPU operations can share a cache handoff. Link only
   // neighboring kernels that leave all tensor bytes untouched on the CPU.
   // The skipped copies and normalization arithmetic are part of the
@@ -512,6 +614,20 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
 TfLiteStatus EvalFc(TfLiteContext* ctx, TfLiteNode* node) {
   if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   bert::BeginGemm(node);
+#ifdef __riscv
+  if (active_gemm && active_gemm->ffn) {
+    const auto& run = *active_gemm->ffn;
+    bool done = RunFfn(run);
+    plan[run.block.Out(1)].skip = done;
+    if (done) {
+      bert::EndGemm();
+      return kTfLiteOk;
+    }
+    // The intermediate has no DDR copy. Always regenerate
+    // the full tensor before the ordinary second FC reads it.
+    bert::BeginGemm(node);
+  }
+#endif
   TfLiteStatus status = fc.invoke(ctx, node);
   bert::EndGemm();
   return status;
@@ -528,8 +644,11 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
     const auto* src = micro::GetEvalInput(ctx, node, 0)->data.uint8;
     // Compose three already rounded integer lookups for a uniform mask.
     // Keep column-dependent masks exact as well.
-    bool uniform = true;
-    for (int j = 1; j < kTokens; ++j) uniform &= mask[j] == mask[0];
+    const auto* heads = plan[id].heads;
+    bool uniform = heads ? heads->uniform : true;
+    if (!heads)
+      for (int j = 1; j < kTokens; ++j) uniform &= mask[j] == mask[0];
+    uint8_t skip = heads ? heads->skip : 0;
     alignas(32) int8_t lookup[256 + 128];
     plan[Output(ops[3].node)].skip = false;
     if (const auto* map = plan[id].mask_scores) {
@@ -546,7 +665,7 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
 #ifdef __riscv
       memcpy(lookup + 256, probability, sizeof(probability));
       lookup[382] = lookup[383] = 0;
-      if (BertScores(src, lookup, probabilities)) {
+      if (skip == 255 || BertScores(src, lookup, probabilities, skip)) {
         plan[Output(ops[3].node)].skip = true;
         return kTfLiteOk;
       }
@@ -554,7 +673,10 @@ TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
     }
     for (int r = 0; r < 8 * kTokens; ++r, src += 128) {
       auto* row = scores + r * kTokens;
-      if (uniform) {
+      if ((skip >> (r / kTokens)) & 1) {
+        // Q*K was elided. A tied row is sufficient on software fallback.
+        memset(row, 0, kTokens);
+      } else if (uniform) {
         for (int j = 0; j < kTokens; ++j) row[j] = lookup[src[j]];
       } else {
         for (int j = 0; j < kTokens; ++j)
@@ -678,6 +800,21 @@ bool tflite::bert::GatherNorm(TfLiteContext* ctx, TfLiteNode* node) {
 void tflite::bert::BeginGemm(const TfLiteNode* node) {
   const int id = Output(*node);
   active_gemm = id < kMaxTensors ? &plan[id] : nullptr;
+#ifdef __riscv
+  if (active_gemm && !active_gemm->layout && active_gemm->heads) {
+    auto& h = *active_gemm->heads;
+    // The mask broadcasts over heads and queries. Both packed producers
+    // must have completed in hardware for their row norms to be current.
+    const auto* mask = h.mask->data.uint8;
+    h.uniform = true;
+    for (int j = 1; j < kTokens; ++j) h.uniform &= mask[j] == mask[0];
+    h.skip = 0;
+    if (h.uniform && plan[h.q].skip && plan[h.k].skip) {
+      uint32_t bits = cfu_op0_hw(16, uint32_t(h.limit), uint32_t(h.limit >> 32));
+      if (bits <= 255) h.skip = bits;
+    }
+  }
+#endif
   if (active_gemm && active_gemm->layout) {
     plan[active_gemm->first_copy].skip = false;
     plan[active_gemm->second_copy].skip = false;
@@ -685,6 +822,21 @@ void tflite::bert::BeginGemm(const TfLiteNode* node) {
 }
 
 void tflite::bert::EndGemm() { active_gemm = nullptr; }
+
+uint32_t tflite::bert::UniformRange() {
+  const auto* h = active_gemm ? active_gemm->heads : nullptr;
+  return h && h->uniform && !active_gemm->layout ? h->range : 0;
+}
+
+void tflite::bert::MarkUniform(int head) {
+  active_gemm->heads->skip |= 1u << head;
+}
+
+uint8_t tflite::bert::UniformHeads() {
+  return active_gemm && active_gemm->heads ? active_gemm->heads->skip : 0;
+}
+
+const int8_t* tflite::bert::UniformRow() { return uniform_row; }
 
 // Consume the handoff before checking parameters, so even a rejected
 // command forces a fresh fence after the software fallback.

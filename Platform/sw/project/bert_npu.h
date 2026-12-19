@@ -40,16 +40,17 @@ inline bool BertNorm(const int8_t* a, const int8_t* b, int8_t* out,
 }
 
 inline bool BertScores(const uint8_t* input, const int8_t* lookup,
-                       int8_t* output) {
+                       int8_t* output, uint8_t skip) {
   if (!BertAligned(input, lookup, output, nullptr)) return false;
   BertOperands(input, lookup, output, nullptr);
-  return cfu_op0_hw(15, 0, 0) == 0;
+  return cfu_op0_hw(15, skip, 0) == 0;
 }
 
 inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
                      int cols, const int8_t* a, const int8_t* weights,
                      const int32_t* bias, int8_t* out, int layout = 0,
-                     bool chained = false) {
+                     bool chained = false, bool repeat_pv = false,
+                     uint32_t range = 0, int head = 0) {
   bool owned = tflite::bert::ContinueGemm();
   if (rows < 1 || rows > 128 || depth < 64 || depth > 2048 || depth % 4 ||
       cols < 1 || cols > 2048 || p.output_shift > 0 || p.output_shift < -31)
@@ -86,7 +87,14 @@ inline bool BertGemm(const tflite::FullyConnectedParams& p, int rows, int depth,
     cfu_op0_hw(11, limits, layout);
   }
   BertOperands(a, weights, dest, bias, chained || owned);
-  if (cfu_op0_hw(12, (rows << 16) | depth, width) != 0) return false;
+  const uint32_t config = width | (int(repeat_pv) << 12) | range;
+  uint32_t result = cfu_op0_hw(12, (rows << 16) | depth, config);
+  if (range && result == 2) {
+    // The whole Q*K tile was tied. No score bytes were written.
+    tflite::bert::MarkUniform(head);
+  } else if (result != 0) {
+    return false;
+  }
   if (dest == out) {
     tflite::bert::FinishGemmDma();
   } else {

@@ -604,7 +604,7 @@ wire        mem_busy;
 wire        mem_confirmed_hit;
 wire [31:0] dcache_in_value_i;
 wire        dcache_in_valid_i;
-wire        dcache_hit_o;
+wire        dcache_hit_o, fast_hit;
 
 wire [31:0] cdma_addr, cdma_wdata, cdma_data_i;
 wire        cdma_valid_i, cdma_rd_o, cdma_wr_o;
@@ -632,7 +632,7 @@ MEM m_MEM (
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
-    .dcache_hit_i        (dcache_hit_o),
+    .dcache_hit_i        (dcache_hit_o), .fast_hit_i        (fast_hit),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
     .cdma_rd_o   (cdma_rd_o), .cdma_wr_o    (cdma_wr_o),
@@ -696,6 +696,8 @@ ForwardUnit m_Forward (
 );
 
 dcache_pro m_dcache (
+    .ex_index_i        (EX_mem_addr_out[13:5]), .mem_tag_i (MEM_mem_addr[31:14]),
+    .fast_hit_o        (fast_hit),
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),

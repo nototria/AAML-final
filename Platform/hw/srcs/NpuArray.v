@@ -5,16 +5,24 @@
 module NpuArray (
     input clk, input rst_n,
     input load, input [6:0] load_row, input [8:0] load_word,
-    input [31:0] load_data,
+    input [31:0] load_data, input [3:0] load_mask,
     input single_row, input step, input first, input last, input [8:0] k_word,
     input [31:0] weight, input [31:0] bias,
     input signed [8:0] x_offset, input signed [8:0] w_offset,
     output reg result_valid, output reg signed [31:0] result
 );
-    reg load_q;
-    reg [6:0] row_q;
-    reg [8:0] word_q;
-    reg [31:0] data_q;
+    // Register the read address in each group. The matching input stage
+    // takes one cycle per tile and keeps the panel mux off the RAM inputs.
+    reg [31:0] weight_q, bias_q;
+    reg step_q, first_q, last_q;
+    always @(posedge clk) begin
+        step_q <= rst_n && step;
+        first_q <= first;
+        last_q <= last;
+        weight_q <= weight;
+        bias_q <= bias;
+    end
+
     reg signed [8:0] centered [0:3], w [0:3];
     reg [6:0] valid_pipe, first_pipe, last_pipe;
     reg [6:0] drain;
@@ -22,17 +30,13 @@ module NpuArray (
     wire capture = last_pipe[6];
     integer b;
     always @(posedge clk) begin
-        load_q <= rst_n && load;
-        row_q <= load_row;
-        word_q <= load_word;
-        data_q <= load_data;
         for (b=0;b<4;b=b+1) begin
-            centered[b] <= $signed(weight[8*b +: 8]) + w_offset;
+            centered[b] <= $signed(weight_q[8*b +: 8]) + w_offset;
             w[b] <= centered[b];
         end
-        valid_pipe <= rst_n ? {valid_pipe[5:0],step} : 0;
-        first_pipe <= {first_pipe[5:0],step && first};
-        last_pipe <= rst_n ? {last_pipe[5:0],step && last} : 0;
+        valid_pipe <= rst_n ? {valid_pipe[5:0],step_q} : 0;
+        first_pipe <= {first_pipe[5:0],step_q && first_q};
+        last_pipe <= rst_n ? {last_pipe[5:0],step_q && last_q} : 0;
         drain <= capture ? 0 : drain + 1'b1;
         if (!rst_n) shifting <= 0;
         else if (capture) shifting <= 1;
@@ -47,7 +51,7 @@ module NpuArray (
     reg signed [31:0] base, base_q, base_qq, common_bias;
     reg [31:0] bias1, bias2, bias3, bias4;
     always @(posedge clk) begin
-        bias1 <= bias;
+        bias1 <= bias_q;
         bias2 <= bias1;
         bias3 <= bias2;
         bias4 <= bias3;
@@ -64,17 +68,49 @@ module NpuArray (
     wire signed [26:0] chain [0:128];
     assign chain[128] = 0;
     always @(posedge clk) result <= {{5{chain[0][26]}},chain[0]} + common_bias;
+    // Register the write data and both addresses locally for every
+    // group of eight RAM banks. This limits routing delay across the array.
     genvar i,j;
+    wire [2:0] wr_row [0:15];
+    wire [8:0] wr_word [0:15], rd_word [0:15];
+    wire [3:0] wr_mask [0:15];
+    wire [31:0] wr_data [0:15];
+    generate for (i=0;i<16;i=i+1) begin : group
+        (* dont_touch="yes" *) reg [2:0] row_q;
+        (* dont_touch="yes" *) reg [8:0] word_q, read_q;
+        (* dont_touch="yes" *) reg [3:0] mask_q;
+        (* dont_touch="yes" *) reg [31:0] data_q;
+        always @(posedge clk) begin
+            row_q <= load_row[2:0];
+            word_q <= load_word;
+            read_q <= k_word;
+            mask_q <= rst_n && load && load_row[6:3] == i ? load_mask : 0;
+            data_q <= load_data;
+        end
+        assign wr_row[i] = row_q;
+        assign wr_word[i] = word_q;
+        assign rd_word[i] = read_q;
+        assign wr_mask[i] = mask_q;
+        assign wr_data[i] = data_q;
+    end endgenerate
     generate for (i=0;i<64;i=i+1) begin : pair
+        localparam G = i/4;
         (* ram_style = "block" *) reg [31:0] even [0:511], odd [0:511];
         reg [31:0] lo,hi;
+        wire [8:0] addr = wr_word[G];
+        wire [31:0] data = wr_data[G];
+        wire [3:0] en = wr_row[G][2:1] == i[1:0] ? wr_mask[G] : 4'd0;
+        integer byte_idx;
         always @(posedge clk) begin
-            if (load_q && row_q == 2*i)   even[word_q] <= data_q;
-            // Rows arrive in order. Seed the other half as well so
-            // that a final unpaired row has a defined packed operand.
-            if (load_q && row_q[6:1] == i) odd[word_q] <= data_q;
-            lo <= even[k_word];
-            hi <= odd[k_word];
+            for (byte_idx=0;byte_idx<4;byte_idx=byte_idx+1)
+                if (en[byte_idx]) begin
+                    if (!wr_row[G][0])
+                        even[addr][8*byte_idx+:8] <= data[8*byte_idx+:8];
+                    // Also initialize the odd lane of an unpaired final row.
+                    odd[addr][8*byte_idx+:8] <= data[8*byte_idx+:8];
+                end
+            lo <= even[rd_word[G]];
+            hi <= odd[rd_word[G]];
         end
         wire signed [15:0] p [0:7];
         for (j=0;j<4;j=j+1) begin : mul

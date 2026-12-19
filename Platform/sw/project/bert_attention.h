@@ -9,6 +9,12 @@ namespace bert {
 // after the driver confirms all output rows were written successfully.
 void BeginGemm(const TfLiteNode* node);
 void EndGemm();
+uint64_t ScoreLimit(const TfLiteNode& node, const uint8_t* scale,
+                    int q_zero, int k_zero, uint32_t* range);
+uint32_t UniformRange();
+void MarkUniform(int head);
+uint8_t UniformHeads();
+const int8_t* UniformRow();
 bool ContinueGemm();
 void FinishGemmDma();
 int GemmLayout();  // 0 regular, 1 V, 2 Q, 3 K, 4 P*V

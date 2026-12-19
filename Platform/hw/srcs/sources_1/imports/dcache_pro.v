@@ -27,6 +27,9 @@ module dcache_pro(
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
     input [31:0]cpu_data_i,
+    input [8:0] ex_index_i,
+    input [17:0] mem_tag_i,
+    output fast_hit_o,
     input [3:0]mask_i,
     input cpu_req_wr,
     input cpu_req_rd,
@@ -121,6 +124,42 @@ module dcache_pro(
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
     assign hit_o = hit;
+
+    // Read both ways one cycle early for back-to-back admission. EX
+    // provides the index while the address adder finishes the upper bits.
+    // Use the comparison only on a direct load/store's first MEM cycle.
+    // Normal lookup, refill and cache maintenance still use the main tags.
+    wire [1:0] fast_match;
+    assign fast_hit_o = |fast_match;
+    genvar way;
+    generate for (way = 0; way < 2; way = way + 1) begin : admission
+        (* ram_style = "block" *) reg [17:0] tags [0:511];
+        (* ram_style = "distributed" *) reg valid [0:511];
+        reg [17:0] tag_q, write_tag_q;
+        reg valid_q, write_valid_q, bypass_q;
+        integer i;
+        initial begin
+            for (i = 0; i < 512; i = i + 1)
+                valid[i] = 1'b0;
+        end
+        always @(posedge clk) begin
+            // Validity is set only on refill, together with the new tag.
+            // Invalidate writes discard both fields. Explicit forwarding
+            // handles address collisions independently of RAM mode.
+            if (wr_vld[way]) begin
+                tags[cache_idx_i] <= cache_tag_i;
+                valid[cache_idx_i] <= vld_i;
+            end
+            tag_q <= tags[ex_index_i];
+            valid_q <= valid[ex_index_i];
+            bypass_q <= wr_vld[way] && cache_idx_i == ex_index_i;
+            write_tag_q <= cache_tag_i;
+            write_valid_q <= vld_i;
+        end
+        assign fast_match[way] = bypass_q ?
+            (write_valid_q && write_tag_q == mem_tag_i) :
+            (valid_q && tag_q == mem_tag_i);
+    end endgenerate
 	
     
     // FSM parameter //

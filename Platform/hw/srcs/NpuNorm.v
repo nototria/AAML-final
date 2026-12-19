@@ -157,6 +157,9 @@ endmodule
 // first 256 clocks issue all 512 channels. Another 28 clocks cover both
 // threshold searches, the root lookup and the affine pipeline drain.
 module NpuNorm (
+    input use_ffn, input [3:0] ffn_we,
+    input [11:0] ffn_wr, input [31:0] ffn_data,
+    input [13:0] ffn_rd, output [31:0] ffn_out,
     input clk, input rst_n,
     input param_load, input a_load, input b_load,
     input [14:0] index, input [31:0] data,
@@ -234,8 +237,24 @@ module NpuNorm (
     wire [15:0] added, squared, factor, scaled_x, scaled_mean, shifted;
     NormAdd add_in(clk, param && addr[14:10] == 20, addr[9:0], wd,
                    zeros[7:0], a_pair, b_pair, added);
-    NormByteTable square(clk, param && !addr[14], addr[13:0], wd,
-                         {mean,sq_x[7:0]}, {mean,sq_x[15:8]}, squared);
+    // Squared differences and FFN never run concurrently. Split
+    // the 64 KiB table into four banks so one FFN read gathers a
+    // byte from each. The next normalization reloads all parameters.
+    wire [15:0] lut [0:3];
+    reg [1:0] sa0,sa1,sa2,sa3;
+    always @(posedge clk) begin
+        sa0 <= mean[7:6]; sa1 <= sa0; sa2 <= sa1; sa3 <= sa2;
+    end
+    genvar i;
+    generate for (i=0; i<4; i=i+1) begin : shared
+        NormByteTable #(.BITS(14)) square(
+            clk, use_ffn ? ffn_we[i] : param && addr[14:12] == i,
+            use_ffn ? ffn_wr : addr[11:0], use_ffn ? ffn_data : wd,
+            {mean[5:0],sq_x[7:0]}, use_ffn ? ffn_rd : {mean[5:0],sq_x[15:8]},
+            lut[i]);
+        assign ffn_out[i*8+:8] = lut[i][15:8];
+    end endgenerate
+    assign squared = lut[sa3];
     NormByteTable #(.BITS(14)) gamma(clk, param && addr[14:12] == 4,
                                     addr[11:0], wd, {root,codes[5:0]},
                                     {root,codes[13:8]}, factor);

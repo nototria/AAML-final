@@ -93,6 +93,7 @@ module MEM
     ,input   [31:0]  dcache_resp_data_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
+    ,input           fast_hit_i
 
     // ---- uncached path (AXI-Lite bridge) ----------------------------------
     ,output  [31:0]  cdma_addr_o
@@ -248,7 +249,9 @@ end
 // in Backend_top.v) -- silently dropping them. Confirmed by simulation: the
 // held version does exactly this and loses a third back-to-back load's
 // result; the single-cycle pulse throttles to one admission per handoff.
-assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
+// Fast dispatch is the first MEM cycle after EX issues an access.
+// The independent admission tag read corresponds to exactly this cycle.
+assign mem_confirmed_hit_o = dispatch_is_fast & fast_hit_i;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's
