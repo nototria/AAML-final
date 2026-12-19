@@ -307,7 +307,11 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
+			// DMA handoff via fence.i. A set is invalidated only once both
+            // ways are clean, including lines shared with adjacent tensors.
+            CL_SCAN: if (!(walk_dty0 | walk_dty1))
+                        wr_vld = 2'b11;
+            CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};

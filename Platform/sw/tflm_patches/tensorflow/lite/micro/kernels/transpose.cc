@@ -12,6 +12,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <cstring>
+
+#include "bert_attention.h"
 #include "tensorflow/lite/kernels/internal/reference/transpose.h"
 
 #include "tensorflow/lite/c/common.h"
@@ -72,7 +75,29 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+// [token, head, channel] -> [head, channel, token]. Four token bytes
+// form one aligned output word. P has zero weights for the last three lanes.
+void PackValues(const uint8_t* src, uint8_t* dst) {
+  for (int h = 0; h < 8; ++h) {
+    for (int row = 0; row < 124; row += 4) {
+      const uint8_t* in = src + row * 512 + h * 64;
+      uint8_t* out = dst + h * (64 * 128) + row;
+      for (int c = 0; c < 64; ++c) {
+        const uint32_t word = in[c] | (uint32_t(in[c + 512]) << 8) |
+                              (uint32_t(in[c + 1024]) << 16) |
+                              (uint32_t(in[c + 1536]) << 24);
+        __builtin_memcpy(out + c * 128, &word, 4);
+      }
+    }
+    for (int c = 0; c < 64; ++c) {
+      const uint32_t word = src[124 * 512 + h * 64 + c];
+      __builtin_memcpy(dst + (h * 64 + c) * 128 + 124, &word, 4);
+    }
+  }
+}
+
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   const TfLiteEvalTensor* perm_tensor =
       tflite::micro::GetEvalInput(context, node, kPermTensor);
   const int32_t* perm_data = perm_tensor->data.i32;
@@ -98,6 +123,30 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
+      if (bert::PackedAttentionNode(node)) {
+        PackValues(input->data.uint8, output->data.uint8);
+        break;
+      }
+      // Q/K and attention results swap head and token, preserving a
+      // contiguous 64-byte channel vector.
+      if (size == 4 && perm_data[0] == 0 && perm_data[1] == 2 &&
+          perm_data[2] == 1 && perm_data[3] == 3 &&
+          input->dims->data[0] == 1 && input->dims->data[3] == 64) {
+        int rows = input->dims->data[1], cols = input->dims->data[2];
+        int stride = output->dims->data[2];
+        for (int i = 0; i < rows; ++i) {
+          for (int j = 0; j < cols; ++j) {
+            memcpy(output->data.int8 + (j * stride + i) * 64,
+                   input->data.int8 + (i * cols + j) * 64, 64);
+          }
+        }
+        if (stride > rows) {
+          for (int j = 0; j < cols; ++j)
+            memset(output->data.int8 + (j * stride + rows) * 64, 0,
+                   (stride - rows) * 64);
+        }
+        break;
+      }
       reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
                                tflite::micro::GetTensorData<int8_t>(input),
                                tflite::micro::GetTensorShape(output),

@@ -1,18 +1,501 @@
 #include "tflm_ops.h"
 
+#include <algorithm>
+#include <cstring>
+
+#include "bert_attention.h"
+#include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
+#include "tensorflow/lite/micro/kernels/add.h"
+#include "tensorflow/lite/micro/kernels/bert_binary.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/kernels/mul.h"
+
+// The model object is generated in parallel with this translation unit.
+extern "C" const uint8_t g_model[];
+
+namespace {
+using namespace tflite;
+
+constexpr int kTokens = 125;
+constexpr int kMaxTensors = 512;
+struct TensorPlan {
+  int consumers;
+  bool skip;
+  bool fill;
+  bool packed;
+  int8_t value;
+  const NodeAndRegistration* fused;
+  int layout;
+  int first_copy;
+  int second_copy;
+};
+TensorPlan plan[kMaxTensors];
+TensorPlan* active_gemm;
+
+// The lifetime of K and Q ends at Q*K. Their buffers can then hold V and
+// P*V respectively. Keep these separate from arena-managed activations,
+// since direct NPU writes start before the corresponding transpose node.
+alignas(32) int8_t kv[8 * 128 * 64], qp[8 * 128 * 64];
+
+int8_t* PackedBuffer(int layout) { return (layout & 1) ? kv : qp; }
+
+const TfLiteNode* cls_residual;
+TfLiteRegistration fc, add, mul, softmax;
+int8_t probability[kTokens + 1];
+// Fused MUL + ADD + ADD writes scores directly here for the immediately
+// following softmax. One workspace suffices for the serial interpreter.
+alignas(32) int8_t scores[8 * kTokens * kTokens];
+#ifdef __riscv
+// Direct output must not alias the input of the earlier MUL node.
+alignas(32) int8_t probabilities[8 * kTokens * 128];
+#endif
+
+template <typename Params>
+const bert::BinaryData<Params>& Data(const NodeAndRegistration& op) {
+  return *static_cast<const bert::BinaryData<Params>*>(op.node.user_data);
+}
+
+int Output(const TfLiteNode& node) { return node.outputs->data[0]; }
+
+bool HasShape(const TfLiteEvalTensor& t, std::initializer_list<int> shape) {
+  return t.dims->size == static_cast<int>(shape.size()) &&
+         std::equal(shape.begin(), shape.end(), t.dims->data);
+}
+
+// Match the quantized BERT block by its dataflow. A tensor whose only reader
+// is in this chain can safely be omitted or stored as a single query row.
+struct Block {
+  NodeAndRegistration* ops;
+  TfLiteEvalTensor* tensors;
+
+  int Code(int i) const { return ops[i].registration->builtin_code; }
+  int Out(int i) const { return Output(ops[i].node); }
+  int In(int i, int j = 0) const { return ops[i].node.inputs->data[j]; }
+  TfLiteEvalTensor& Tensor(int i) const { return tensors[Out(i)]; }
+
+  bool IsAttention() const {
+    static const int kinds[] = {
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_RESHAPE,
+        BuiltinOperator_TRANSPOSE, BuiltinOperator_FULLY_CONNECTED,
+        BuiltinOperator_RESHAPE, BuiltinOperator_TRANSPOSE,
+        BuiltinOperator_BATCH_MATMUL, BuiltinOperator_MUL,
+        BuiltinOperator_ADD, BuiltinOperator_ADD, BuiltinOperator_SOFTMAX,
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_RESHAPE,
+        BuiltinOperator_TRANSPOSE, BuiltinOperator_BATCH_MATMUL,
+        BuiltinOperator_TRANSPOSE, BuiltinOperator_RESHAPE,
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_ADD};
+    for (int i = 0; i <= 18; ++i) {
+      if (Code(i) != kinds[i] || Tensor(i).type != kTfLiteInt8) return false;
+      if (i < 18 && plan[Out(i)].consumers != 1) return false;
+      if (i && i != 3 && i != 11 && i != 14 && In(i) != Out(i - 1))
+        return false;
+    }
+    if (In(6, 1) != Out(2) || In(14) != Out(10) || In(14, 1) != Out(13))
+      return false;
+    const auto& scale = tensors[In(7, 1)];
+    const auto& perm = tensors[In(15, 1)];
+    const auto& pv = *static_cast<TfLiteBatchMatMulParams*>(ops[14].node.builtin_data);
+    if (pv.adj_x || pv.adj_y || scale.type != kTfLiteInt8 ||
+        scale.data.int8 == nullptr || !HasShape(scale, {}) ||
+        !HasShape(tensors[In(8, 1)], {1, 1, 1, kTokens}) ||
+        !HasShape(tensors[In(9, 1)], {}) ||
+        !HasShape(Tensor(11), {1, kTokens, 512}) ||
+        !HasShape(Tensor(12), {1, kTokens, 8, 64}) ||
+        !HasShape(Tensor(13), {1, 8, kTokens, 64}) ||
+        In(13, 1) != In(15, 1) ||
+        !HasShape(Tensor(14), {1, 8, kTokens, 64}) ||
+        !HasShape(Tensor(15), {1, kTokens, 8, 64}) ||
+        !HasShape(Tensor(16), {kTokens, 512}) ||
+        !HasShape(Tensor(17), {kTokens, 512}) ||
+        !HasShape(perm, {4}) || !perm.data.i32 ||
+        perm.data.i32[0] != 0 || perm.data.i32[1] != 2 ||
+        perm.data.i32[2] != 1 || perm.data.i32[3] != 3)
+      return false;
+    for (int i = 6; i <= 10; ++i) {
+      if (!HasShape(Tensor(i), {1, 8, kTokens, kTokens})) return false;
+    }
+
+    return true;
+  }
+
+  void RouteGemm(int i, int layout) const {
+    auto& op = plan[Out(i)];
+    op.layout = layout;
+    op.first_copy = Out(i + 1);
+    op.second_copy = Out(i + 2);
+    // The ordinary reshape/transpose fallback writes to this same
+    // destination when the accelerator does not complete a packed GEMM.
+    Tensor(i + 2).data.int8 = PackedBuffer(layout);
+  }
+
+  bool CanFuse() const {
+    const auto& qk = *static_cast<TfLiteBatchMatMulParams*>(ops[6].node.builtin_data);
+    const auto& scale = Data<OpDataMul>(ops[7]);
+    const auto& mask = Data<OpDataAdd>(ops[8]);
+    const auto& bias = Data<OpDataAdd>(ops[9]);
+    return !qk.adj_x && qk.adj_y && In(2, 1) == In(15, 1) &&
+           HasShape(Tensor(0), {1, kTokens, 512}) &&
+           HasShape(Tensor(1), {1, kTokens, 8, 64}) &&
+           HasShape(Tensor(3), {1, kTokens, 512}) &&
+           HasShape(Tensor(4), {1, kTokens, 8, 64}) &&
+           HasShape(Tensor(5), {1, 8, kTokens, 64}) &&
+           In(5, 1) == In(15, 1) &&
+           HasShape(Tensor(2), {1, 8, kTokens, 64}) &&
+           scale.scalar && scale.table && !mask.scalar && mask.table &&
+           bias.scalar && bias.table;
+  }
+
+  bool ConstantScores(int8_t* value) const {
+    // Use the prepared integer parameters including both rounding stages.
+    const auto& scale = tensors[In(7, 1)];
+    const auto& p = *static_cast<const OpDataMul*>(ops[7].node.user_data);
+    const int factor = scale.data.int8[0] - p.input2_zero_point;
+    for (int x = -128; x <= 127; ++x) {
+      int y = MultiplyByQuantizedMultiplier((x - p.input1_zero_point) * factor,
+                                            p.output_multiplier, p.output_shift);
+      y = std::min(p.output_activation_max,
+                   std::max(p.output_activation_min, y + p.output_zero_point));
+      if (x != -128 && y != *value) return false;
+      *value = y;
+    }
+    return true;
+  }
+
+  // After the last attention projection, each op must act within a token,
+  // and the sole exit must take token zero. Check reductions and external
+  // inputs explicitly before restricting the final residual and feedforward.
+  bool ClsOnly() const {
+    if (Code(42) != BuiltinOperator_STRIDED_SLICE || In(42) != Out(41) ||
+        !HasShape(tensors[In(18, 1)], {1, kTokens, 512}))
+      return false;
+    const auto& slice = *static_cast<TfLiteStridedSliceParams*>(ops[42].node.builtin_data);
+    const auto& begin = tensors[In(42, 1)];
+    const auto& stride = tensors[In(42, 3)];
+    if (slice.shrink_axis_mask != 2 || slice.ellipsis_mask || slice.new_axis_mask ||
+        !HasShape(begin, {3}) || !HasShape(stride, {3}) ||
+        !begin.data.i32 || !stride.data.i32 || begin.data.i32[1] != 0 ||
+        stride.data.i32[1] != 1)
+      return false;
+    int remaining[42] = {};
+    for (int i = 18; i < 42; ++i) {
+      const auto& t = Tensor(i);
+      if (t.type != kTfLiteInt8 || t.dims->size != 3 ||
+          t.dims->data[0] != 1 || t.dims->data[1] != kTokens)
+        return false;
+      remaining[i] = plan[Out(i)].consumers;
+      switch (Code(i)) {
+        case BuiltinOperator_MEAN: {
+          const auto& axis = tensors[In(i, 1)];
+          if (!HasShape(axis, {1}) || !axis.data.i32 || axis.data.i32[0] != 2)
+            return false;
+          break;
+        }
+        case BuiltinOperator_FULLY_CONNECTED:
+        case BuiltinOperator_ADD:
+        case BuiltinOperator_MUL:
+        case BuiltinOperator_SUB:
+        case BuiltinOperator_RSQRT:
+        case BuiltinOperator_SQUARED_DIFFERENCE:
+          break;
+        default:
+          return false;
+      }
+      if (i == 18) continue;
+      for (int j = 0; j < ops[i].node.inputs->size; ++j) {
+        int id = In(i, j);
+        if (id < 0 || tensors[id].dims->size < 3) continue;
+        int producer = i - 1;
+        while (producer >= 18 && Out(producer) != id) --producer;
+        if (producer < 18) return false;
+        --remaining[producer];
+      }
+    }
+    --remaining[41];  // Consumed by the slice.
+    for (int i = 18; i < 42; ++i) {
+      if (remaining[i] != 0) return false;
+    }
+    return true;
+  }
+};
+
+// The arena planner sizes activation buffers from EvalTensor dimensions
+// after Prepare. Copy the shapes before changing them to keep the model
+// immutable and reserve the full padded size for every packed tensor.
+bool Resize(TfLiteContext* ctx, TfLiteEvalTensor& t, int axis, int length = 1) {
+  size_t bytes = TfLiteIntArrayGetSizeInBytes(t.dims->size);
+  auto* dims = static_cast<TfLiteIntArray*>(ctx->AllocatePersistentBuffer(ctx, bytes));
+  if (!dims) return false;
+  memcpy(dims, t.dims, bytes);
+  dims->data[axis] = length;
+  t.dims = dims;
+  return true;
+}
+
+TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(ctx, fc.prepare(ctx, node));
+  // The classifier comes after all encoder operators in the bundled model.
+  if (!HasShape(*micro::GetEvalOutput(ctx, node, 0), {1, 2})) return kTfLiteOk;
+  const Model* model = GetModel(g_model);
+  if (model->subgraphs()->size() != 1) return kTfLiteOk;
+  const auto* graph = model->subgraphs()->Get(0);
+  if (graph->tensors()->size() > kMaxTensors) return kTfLiteOk;
+  auto* allocations = GetMicroContext(ctx)->graph().GetAllocations();
+  auto* ops = allocations->node_and_registrations;
+  const int count = graph->operators()->size();
+  if (count < 2 || &ops[count - 2].node != node) return kTfLiteOk;
+  for (int i = 0; i < count; ++i) {
+    const auto& op = ops[i].node;
+    if (op.outputs->size != 1) return kTfLiteOk;
+    for (int j = 0; j < op.inputs->size; ++j) {
+      int id = op.inputs->data[j];
+      if (id >= 0) ++plan[id].consumers;
+    }
+  }
+  for (unsigned i = 0; i < graph->outputs()->size(); ++i)
+    ++plan[graph->outputs()->Get(i)].consumers;
+  for (int i = 0; i + 18 < count - 2; ++i) {
+    Block b{ops + i, allocations->tensors};
+    if (!b.IsAttention()) continue;
+    const auto& p = *static_cast<const SoftmaxParams*>(ops[i + 10].node.user_data);
+    if (!p.diff_min) {
+      // Write probabilities and transposed V directly to aligned 128-byte
+      // rows, including the three entries needed to round K up to 128.
+      TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(10), 3, 128));
+      TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(13), 2, 64));
+      b.Tensor(13).dims->data[3] = 128;
+      plan[b.Out(13)].packed = true;
+      plan[b.Out(14)].packed = true;
+      b.RouteGemm(11, 1);  // V
+      b.RouteGemm(14, 4);  // P*V
+    }
+    int8_t score;
+    if (!b.ConstantScores(&score)) {
+      if (!p.diff_min && b.CanFuse()) {
+        // Pad K and Q*K columns at their producers. The composed scale
+        // consumes only the original 125 columns of each score row.
+        TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(2), 2, 128));
+        TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(6), 3, 128));
+        plan[b.Out(7)].fused = plan[b.Out(10)].fused = b.ops + 7;
+#ifdef __riscv
+        b.Tensor(10).data.int8 = probabilities;
+#endif
+        plan[b.Out(8)].skip = plan[b.Out(9)].skip = true;
+        b.RouteGemm(0, 3);  // K
+        b.RouteGemm(3, 2);  // Q
+      }
+      continue;
+    }
+    for (int j = 0; j < 7; ++j) plan[b.Out(j)].skip = true;
+    plan[b.Out(7)].fill = true;
+    plan[b.Out(7)].value = score;
+    // The mask is broadcast over heads and queries. Every query therefore
+    // gets the same probability row, P*V result and output projection.
+    for (int j = 7; j <= 10; ++j)
+      TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(j), 2));
+    TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(14), 2));
+    TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(15), 1));
+    TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(16), 0));
+    TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(17), 0));
+    if (i + 42 < count - 2 && b.ClsOnly()) {
+      cls_residual = &ops[i + 18].node;
+      for (int j = 18; j < 42; ++j)
+        TF_LITE_ENSURE(ctx, Resize(ctx, b.Tensor(j), 1));
+    }
+    i += 18;
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus EvalFc(TfLiteContext* ctx, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
+  bert::BeginGemm(node);
+  TfLiteStatus status = fc.invoke(ctx, node);
+  bert::EndGemm();
+  return status;
+}
+
+TfLiteStatus EvalMul(TfLiteContext* ctx, TfLiteNode* node) {
+  int id = Output(*node);
+  if (id < kMaxTensors && plan[id].fused) {
+    const auto* ops = plan[id].fused;
+    const auto* scale = Data<OpDataMul>(ops[0]).table;
+    const auto* add_mask = Data<OpDataAdd>(ops[1]).table;
+    const auto* bias = Data<OpDataAdd>(ops[2]).table;
+    const auto* mask = micro::GetEvalInput(ctx, &ops[1].node, 1)->data.uint8;
+    const auto* src = micro::GetEvalInput(ctx, node, 0)->data.uint8;
+    // Compose three already rounded integer lookups for a uniform mask.
+    // Keep column-dependent masks exact as well.
+    bool uniform = true;
+    for (int j = 1; j < kTokens; ++j) uniform &= mask[j] == mask[0];
+    alignas(32) int8_t lookup[256 + 128];
+    plan[Output(ops[3].node)].skip = false;
+    if (uniform) {
+      for (int x = 0; x < 256; ++x)
+        lookup[x] = bias[add_mask[(scale[x] << 8) | mask[0]]];
+#ifdef __riscv
+      memcpy(lookup + 256, probability, sizeof(probability));
+      lookup[382] = lookup[383] = 0;
+      if (BertScores(src, lookup, probabilities)) {
+        plan[Output(ops[3].node)].skip = true;
+        return kTfLiteOk;
+      }
+#endif
+    }
+    for (int r = 0; r < 8 * kTokens; ++r, src += 128) {
+      auto* row = scores + r * kTokens;
+      if (uniform) {
+        for (int j = 0; j < kTokens; ++j) row[j] = lookup[src[j]];
+      } else {
+        for (int j = 0; j < kTokens; ++j)
+          row[j] = bias[add_mask[(scale[src[j]] << 8) | mask[j]]];
+      }
+    }
+    return kTfLiteOk;
+  }
+  if (id < kMaxTensors && plan[id].fill) {
+    auto* out = micro::GetEvalOutput(ctx, node, 0);
+    memset(out->data.int8, plan[id].value, 8 * kTokens);
+    return kTfLiteOk;
+  }
+  return mul.invoke(ctx, node);
+}
+
+TfLiteStatus EvalAdd(TfLiteContext* ctx, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
+  if (node != cls_residual) return add.invoke(ctx, node);
+  // The residual is still needed at full length by the V projection.
+  auto* rhs = ctx->GetEvalTensor(ctx, node->inputs->data[1]);
+  auto* full = rhs->dims;
+  rhs->dims = micro::GetEvalOutput(ctx, node, 0)->dims;
+  TfLiteStatus status = add.invoke(ctx, node);
+  rhs->dims = full;
+  return status;
+}
+
+// diff_min == 0 means only ties with the row maximum survive. Each of them
+// contributes exp(0), so a row of N zeros reproduces exactly the reciprocal,
+// rounding and saturation of the reference kernel for N ties.
+TfLiteStatus PrepareSoftmax(TfLiteContext* ctx, TfLiteNode* node) {
+  TF_LITE_ENSURE_OK(ctx, softmax.prepare(ctx, node));
+  const auto& params = *static_cast<const SoftmaxParams*>(node->user_data);
+  if (micro::GetEvalInput(ctx, node, 0)->type == kTfLiteInt8 &&
+      micro::GetEvalOutput(ctx, node, 0)->type == kTfLiteInt8 &&
+      !params.diff_min && probability[1] == 0) {
+    int8_t zero[kTokens] = {}, result[kTokens];
+    for (int n = 1; n <= kTokens; ++n) {
+      RuntimeShape shape(1, n);
+      reference_ops::Softmax(params, shape, zero, shape, result);
+      probability[n] = result[0];
+    }
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus EvalSoftmax(TfLiteContext* ctx, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
+  const auto* input = micro::GetEvalInput(ctx, node, 0);
+  auto* output = micro::GetEvalOutput(ctx, node, 0);
+  const auto& params = *static_cast<const SoftmaxParams*>(node->user_data);
+  const int last = input->dims->size - 1;
+  if (input->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
+      params.diff_min != 0 || input->dims->data[last] != kTokens)
+    return softmax.invoke(ctx, node);
+  int id = Output(*node);
+  auto* src = id < kMaxTensors && plan[id].fused ? scores : input->data.int8;
+  auto* dst = output->data.int8;
+  const int rows = micro::GetTensorShape(input).FlatSize() / kTokens;
+  const int stride = output->dims->data[last];
+  for (int i = 0; i < rows; ++i, src += kTokens, dst += stride) {
+    int8_t peak = src[0];
+    int ties = 1;
+    for (int j = 1; j < kTokens; ++j) {
+      if (src[j] > peak) {
+        peak = src[j];
+        ties = 1;
+      } else {
+        ties += src[j] == peak;
+      }
+    }
+    int8_t value = probability[ties];
+    if (ties == kTokens) {
+      memset(dst, value, kTokens);
+    } else {
+      for (int j = 0; j < kTokens; ++j)
+        dst[j] = src[j] == peak ? value : -128;
+    }
+    // -128 is the exact quantized zero required by int8 SoftmaxPrepare.
+    for (int j = kTokens; j < stride; ++j) dst[j] = -128;
+  }
+  return kTfLiteOk;
+}
+}  // namespace
+
+void tflite::bert::BeginGemm(const TfLiteNode* node) {
+  const int id = Output(*node);
+  active_gemm = id < kMaxTensors && plan[id].layout ? &plan[id] : nullptr;
+  if (active_gemm) {
+    plan[active_gemm->first_copy].skip = false;
+    plan[active_gemm->second_copy].skip = false;
+  }
+}
+
+void tflite::bert::EndGemm() { active_gemm = nullptr; }
+
+int tflite::bert::GemmLayout() { return active_gemm ? active_gemm->layout : 0; }
+
+int8_t* tflite::bert::GemmDestination() {
+  return active_gemm ? PackedBuffer(active_gemm->layout) : nullptr;
+}
+
+void tflite::bert::PackedGemmDone() {
+  if (active_gemm) {
+    plan[active_gemm->first_copy].skip = true;
+    plan[active_gemm->second_copy].skip = true;
+  }
+}
+
+bool tflite::bert::PackedAttentionNode(const TfLiteNode* node) {
+  int id = Output(*node);
+  return id < kMaxTensors && plan[id].packed;
+}
+
+bool tflite::bert::SkipAttentionNode(const TfLiteNode* node) {
+  int id = Output(*node);
+  return id < kMaxTensors && plan[id].skip;
+}
+
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
-    resolver->AddAdd();
+    memset(plan, 0, sizeof(plan));
+    cls_residual = nullptr;
+    active_gemm = nullptr;
+    fc = tflite::Register_FULLY_CONNECTED();
+    add = tflite::Register_ADD();
+    mul = tflite::Register_MUL();
+    softmax = tflite::Register_SOFTMAX();
+    auto projection = fc;
+    auto residual = add;
+    auto scale = mul;
+    auto attention = softmax;
+    projection.prepare = PlanAttention;
+    projection.invoke = EvalFc;
+    residual.invoke = EvalAdd;
+    scale.invoke = EvalMul;
+    attention.prepare = PrepareSoftmax;
+    attention.invoke = EvalSoftmax;
+
+    resolver->AddAdd(residual);
     resolver->AddBatchMatMul();
     resolver->AddCast();
     resolver->AddDequantize();
-    resolver->AddFullyConnected();
+    resolver->AddFullyConnected(projection);
     resolver->AddGather();
     resolver->AddMean();
-    resolver->AddMul();
+    resolver->AddMul(scale);
     resolver->AddQuantize();
     resolver->AddReshape();
     resolver->AddRsqrt();
-    resolver->AddSoftmax();
+    resolver->AddSoftmax(attention);
     resolver->AddSquaredDifference();
     resolver->AddStridedSlice();
     resolver->AddSub();

@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "bert_attention.h"
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"
 
 #include <algorithm>
@@ -465,6 +466,7 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+  if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
@@ -473,7 +475,8 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   RuntimeShape orig_lhs_shape = tflite::micro::GetTensorShape(lhs);
   RuntimeShape orig_rhs_shape = tflite::micro::GetTensorShape(rhs);
 
-  bool adj_y = op_context.params->adj_y;
+  // The packed V transpose has already swapped the two inner dimensions.
+  bool adj_y = op_context.params->adj_y || bert::PackedAttentionNode(node);
   bool adj_x = op_context.params->adj_x;
 
   // Compress BatchMatMul when third from last RHS dimension is one.
@@ -532,10 +535,14 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           tflite::micro::GetTensorShape(output),
           tflite::micro::GetTensorData<float>(output));
       break;
-    case kTfLiteInt8:
-      return EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
-                      *rhs_tensor, tflite::micro::GetTensorShape(output),
-                      output);
+    case kTfLiteInt8: {
+      bert::BeginGemm(node);
+      TfLiteStatus status =
+          EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
+                   *rhs_tensor, tflite::micro::GetTensorShape(output), output);
+      bert::EndGemm();
+      return status;
+    }
     case kTfLiteInt16:
       return EvalInt16(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                        *rhs_tensor, tflite::micro::GetTensorShape(output),
