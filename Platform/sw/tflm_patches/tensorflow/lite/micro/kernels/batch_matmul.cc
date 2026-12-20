@@ -53,6 +53,16 @@ struct QuantizationOpData {
 };
 
 struct OpData {
+#ifdef __riscv
+  bert::Batch batch;
+  const TfLiteEvalTensor* left;
+  const TfLiteEvalTensor* right;
+  TfLiteEvalTensor* result;
+  uint32_t offsets;
+  int32_t multiplier;
+  uint32_t limits;
+  bool value_sums;
+#endif
   QuantizationOpData* quantization;
 
   // Transpose tensors and state
@@ -295,6 +305,9 @@ TfLiteStatus BatchMatMulPrepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, NumOutputs(node), 1);
 
   PrepareOpContext op_context(context, node);
+#ifdef __riscv
+  op_context.op_data->batch = bert::Batch::Generic;
+#endif
   const TfLiteTensor* lhs_data = op_context.lhs;
   TF_LITE_ENSURE(context, lhs_data != nullptr);
   const TfLiteTensor* rhs_data = op_context.rhs;
@@ -454,6 +467,56 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
   return kTfLiteOk;
 }
 
+#ifdef __riscv
+// All planned products have eight heads, a padded 128-token axis and
+// aligned 64-channel rows. Set up one DMA handoff for all active heads.
+bool RunBatch(const OpData& data) {
+  const auto* lhs = data.left->data.int8;
+  const auto* rhs = data.right->data.int8;
+  const auto* shared = bert::UniformRow();
+  const bool scores = data.batch == bert::Batch::Scores;
+  const bool broadcast = data.batch == bert::Batch::Shared;
+  const uint8_t uniform = bert::UniformHeads();
+  if (scores && uniform == 255) return true;
+  auto* out = scores ? data.result->data.int8 : bert::GemmDestination();
+  bool resident;
+  bool owned = bert::ContinueGemm(rhs, &resident);
+  if (!BertAligned(lhs, rhs, out, shared)) return false;
+  const bool sums = !scores && resident && data.value_sums && shared[0] == -126;
+  if (broadcast && (!sums || lhs != shared)) return false;
+  cfu_op0_hw(10, data.offsets, data.multiplier);
+  cfu_op0_hw(11, data.limits, scores || broadcast ? 0 : 4);
+  if (broadcast) {
+    // A single shared row with coefficients +2 can use the immediately
+    // preceding V projection's 512 resident sums in channel order.
+    BertOperands(lhs, rhs, out, nullptr, owned);
+    if (cfu_op0_hw(12, (1 << 16) | 128, (1 << 15) | 512)) return false;
+  } else {
+    const uint32_t range = bert::UniformRange();
+    for (int i = 0; i < 8; ++i) {
+      const bool tied = (uniform >> i) & 1;
+      if (scores && tied) continue;
+      const int depth = scores ? 64 : 128;
+      const uint32_t rows = tied ? 1 : 125;
+      const auto* a = tied ? shared : lhs + i * 125 * depth;
+      auto* dest = out + i * (scores ? 125 * 128 : 64);
+      BertOperands(a, rhs + i * 128 * 64, dest, nullptr, owned);
+      const uint32_t config = scores ? 128 | range :
+          64 | (int(tied) << 12) | (tied && sums ? (i << 16) | (1 << 15) : 0);
+      uint32_t result = cfu_op0_hw(12, (rows << 16) | depth, config);
+      if (range && result == 2)
+        bert::MarkUniform(i);
+      else if (result)
+        return false;
+      owned = true;
+    }
+  }
+  bert::FinishGemmDma(nullptr);
+  if (!scores) bert::PackedGemmDone();
+  return true;
+}
+#endif
+
 // Perform a batch matrix multiply on
 // LHS <..., A, B>  X  RHS<..., B, C>
 // where the leading dimensions of LHS and RHS obey broadcasting rules
@@ -467,6 +530,17 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   if (bert::SkipAttentionNode(node)) return kTfLiteOk;
+#ifdef __riscv
+  const auto& data = *static_cast<const OpData*>(node->user_data);
+  if (data.batch != bert::Batch::Generic) {
+    bert::BeginGemm(node);
+    bool done = RunBatch(data);
+    bert::EndGemm();
+    if (done) return kTfLiteOk;
+    // On a rejected transfer, retry the entire product from the first
+    // head using ordinary broadcasting and CPU fallback as needed.
+  }
+#endif
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;
@@ -558,6 +632,29 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
 }  // namespace
 
 #ifdef __riscv
+// PlanAttention verifies type, dataflow, adjoints and final packed shapes.
+// Save tensor references because the softmax producer can switch buffers.
+void bert::PlanBatch(const TfLiteNode& node, const TfLiteEvalTensor& lhs,
+                     const TfLiteEvalTensor& rhs, TfLiteEvalTensor& output,
+                     Batch kind) {
+  auto& data = *static_cast<OpData*>(node.user_data);
+  if (!data.quantization) return;
+  const auto& q = *data.quantization;
+  if (q.output_shift < -31 || q.output_shift > 0) return;
+  data.batch = kind;
+  data.left = &lhs;
+  data.right = &rhs;
+  data.result = &output;
+  data.offsets = uint8_t(-q.lhs_zero_point) |
+                 (uint8_t(-q.rhs_zero_point) << 8) |
+                 (uint8_t(q.output_zero_point) << 16);
+  data.limits = -q.output_shift | (uint8_t(q.output_activation_min) << 8) |
+                (uint8_t(q.output_activation_max) << 16);
+  data.multiplier = q.output_multiplier;
+  data.value_sums = q.lhs_zero_point == -128 &&
+                    unsigned(127 - q.rhs_zero_point) < 256;
+}
+
 // Find the maximal interval about dot=0 mapping to a single MUL byte.
 // First walk the contiguous constant part of its prepared table. Then
 // invert the monotone BMM requantizer using the kernel's own rounding.

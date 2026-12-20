@@ -243,14 +243,15 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   bool interleave = sizeof(T) == 1 && bert::GemmLayout() == 4 &&
                     batch_dim0 == 1 && batch_dim1 == 1 && batch_dim2 == 8 &&
                     lhs_rows == 64;
+  const auto* shared_row = bert::UniformRow();
   // The shared uniform row contains 125 equal bytes followed by three
   // padding bytes of -128. For centered coefficients 2 and 0, consume the
   // preceding V projection's channel sums as one contiguous row of 512.
   if (interleave && rhs_cols == 1 && accum_depth == 128 &&
       lhs_ext2 == 64 * 128 && rhs_ext2 == 0 && input_offset == 128 &&
-      reinterpret_cast<const int8_t*>(rhs_data) == bert::UniformRow() &&
-      bert::UniformRow()[0] == -126 &&
-      BertGemm(params, 1, 128, 512, bert::UniformRow(),
+      reinterpret_cast<const int8_t*>(rhs_data) == shared_row &&
+      shared_row[0] == -126 &&
+      BertGemm(params, 1, 128, 512, shared_row,
                reinterpret_cast<const int8_t*>(lhs_data), nullptr,
                bert::GemmDestination(), 0, false, false, 0, 0, true)) {
     bert::PackedGemmDone();
@@ -262,6 +263,13 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   bool chained = false;
   const uint8_t uniform = bert::UniformHeads();
   const uint32_t range = bert::UniformRange();
+  // One completed packed V can serve all tied heads. Only a layout-1
+  // producer updates the sums. A CPU fallback ends this handoff.
+  bool have_sums = interleave && uniform && rhs_cols == 125 &&
+                   accum_depth == 128 && lhs_ext2 == 64 * 128 &&
+                   input_offset == 128 && unsigned(filter_offset + 127) < 256 &&
+                   shared_row[0] == -126 &&
+                   bert::HasValueSums(reinterpret_cast<const int8_t*>(lhs_data));
 #endif
   for (int b0 = 0; b0 < batch_dim0; ++b0) {
     const T* lhs_ptr0 = lhs_data + (b0 * lhs_ext0);
@@ -281,10 +289,12 @@ inline void BatchMatMul(const FullyConnectedParams& params,
         // A certified head needs no Q*K. P*V uses one exact uniform
         // probability row and repeats its output at the 512-byte stride.
         const bool tied = uniform && ((uniform >> b2) & 1);
+        uint32_t config = range;
         if (tied) {
           if (!interleave) continue;
-          rhs_ptr2 = reinterpret_cast<const T*>(bert::UniformRow());
+          rhs_ptr2 = reinterpret_cast<const T*>(shared_row);
           product_rows = 1;
+          if (have_sums) config = (uint32_t(b2) << 16) | (1u << 15);
         }
         // Eval passes B first and A second for the column-major reference
         // implementation. Our engine consumes rows of A and transposed B.
@@ -294,11 +304,12 @@ inline void BatchMatMul(const FullyConnectedParams& params,
             BertGemm(params, product_rows, accum_depth, lhs_rows,
                      reinterpret_cast<const int8_t*>(rhs_ptr2),
                      reinterpret_cast<const int8_t*>(lhs_ptr2), nullptr,
-                     dest, interleave ? 4 : 0, chained, tied, range, b2)) {
+                     dest, interleave ? 4 : 0, chained, tied, config, b2)) {
           chained = (lhs_rows % 4 == 0);
           continue;
         }
         chained = false;
+        have_sums = false;
 #endif
         for (int j = 0; j < product_rows; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {

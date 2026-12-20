@@ -50,6 +50,13 @@ TfLiteStatus PrepareBinary(TfLiteContext* context, TfLiteNode* node,
                         !micro::GetEvalInput(context, node, 0)->dims->size)) {
     return kTfLiteOk;
   }
+#ifdef __riscv
+  // The fused LayerNorm computes its 512-channel products and sums
+  // directly. Skip the full 256 by 256 table for these operations.
+  // EvalBinary returns false on a null table and uses the original
+  // kernels if hardware declines the command. Preserve square tables.
+  if (!swap && !data->scalar && size == 125 * 512) return kTfLiteOk;
+#endif
   const int rows = data->scalar ? 1 : 256;
   data->table = static_cast<uint8_t*>(
       context->AllocatePersistentBuffer(context, rows * 256));

@@ -130,18 +130,8 @@ TfLiteStatus SquaredDifferencePrepare(TfLiteContext* context,
   return kTfLiteOk;
 }
 
-inline int8_t SquaredDifference(int8_t x, int8_t y,
-                                const ArithmeticParams& params) {
-  const int32_t input1_val = params.input1_offset + x;
-  const int32_t input2_val = params.input2_offset + y;
-  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
-  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
-  const int32_t scaled_input1_val =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted_input1_val, params.input1_multiplier, params.input1_shift);
-  const int32_t scaled_input2_val =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          shifted_input2_val, params.input2_multiplier, params.input2_shift);
+inline int8_t SquareAndScale(int32_t scaled_input1_val, int32_t scaled_input2_val,
+                             const ArithmeticParams& params) {
   const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
 
   // Max of this is 255^2 * (1 << 14), so won't overflow 32 bits.
@@ -154,6 +144,21 @@ inline int8_t SquaredDifference(int8_t x, int8_t y,
       std::min(params.quantized_activation_max,
                std::max(params.quantized_activation_min, raw_output));
   return static_cast<int8_t>(clamped_output);
+}
+
+inline int8_t SquaredDifference(int8_t x, int8_t y,
+                                const ArithmeticParams& params) {
+  const int32_t input1_val = params.input1_offset + x;
+  const int32_t input2_val = params.input2_offset + y;
+  const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
+  const int32_t shifted_input2_val = input2_val * (1 << params.left_shift);
+  const int32_t scaled_input1_val =
+      MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          shifted_input1_val, params.input1_multiplier, params.input1_shift);
+  const int32_t scaled_input2_val =
+      MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          shifted_input2_val, params.input2_multiplier, params.input2_shift);
+  return SquareAndScale(scaled_input1_val, scaled_input2_val, params);
 }
 
 template <typename T>
@@ -213,9 +218,20 @@ static TfLiteStatus PrepareSquaredDifferenceTable(TfLiteContext* context, TfLite
     return kTfLiteOk;
   }
   const auto* data = static_cast<OpData*>(node->user_data);
+  // Factor the two independent input roundings out of the table loop.
+  const auto& p = data->arithmetic_params;
+  int32_t a[256], b[256];
+  for (int i = 0; i < 256; ++i) {
+    a[i] = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+        (int8_t(i) + p.input1_offset) * (1 << p.left_shift),
+        p.input1_multiplier, p.input1_shift);
+    b[i] = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+        (int8_t(i) + p.input2_offset) * (1 << p.left_shift),
+        p.input2_multiplier, p.input2_shift);
+  }
   return bert::PrepareBinary<OpData>(
       context, node, [&](int8_t x, int8_t y) {
-        return SquaredDifference(x, y, data->arithmetic_params);
+        return SquareAndScale(a[uint8_t(x)], b[uint8_t(y)], p);
       }, /*swap=*/true);
 }
 

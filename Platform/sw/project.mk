@@ -7,3 +7,10 @@ TENSOR_ARENA_SIZE := 11000000
 # Include .sbss after .bss in the range cleared by the stock startup code.
 override LDLIBS := --specs=nano.specs -u _printf_float \
     -Wl,--wrap=__bss_end,--defsym=__wrap___bss_end=_heap_start -lm -lstdc++ -lc
+
+# Optimize the TFLM operators and interpreter together at link time.
+# TFLM release mode omits diagnostic strings and per-node profiler setup.
+BUILD_DIR ?= $(abspath ../build/sw)
+$(BUILD_DIR)/obj/tensorflow/lite/%.o: private CXX += -flto -DTF_LITE_STRIP_ERROR_STRINGS
+$(BUILD_DIR)/obj/project/tflm_ops.o: private CXX += -flto -DTF_LITE_STRIP_ERROR_STRINGS
+override LDLIBS += -flto -O3
