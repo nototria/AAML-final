@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // Broadcast four centered weights to 128 rows. Each DSP multiplies
-// an unsigned and a signed activation by the same signed nine-bit weight.
+// two unsigned activations by the same signed nine-bit weight.
 module NpuArray (
     input clk, input rst_n,
     input load, input [6:0] load_row, input [8:0] load_word,
@@ -199,12 +199,10 @@ module NpuArray (
     reg signed [9:0] sum01, sum23;
     reg signed [10:0] sum4, sum4_q;
     reg signed [8:0] x_zero;
-    // Even rows use x + 128 to remove the carry chain before every DSP.
-    // Compensate once per four weights and alternate the two bias sums
-    // as pairs shift out, starting with the even row at each capture.
-    reg signed [19:0] product, correction, even_correction;
-    reg signed [31:0] base, base_q, even_base, even_base_q;
-    reg signed [31:0] common_bias, next_bias;
+    // All rows store x + 128. The common correction is zero for the
+    // FFN projection, where the activation zero point is -128.
+    reg signed [19:0] product, correction;
+    reg signed [31:0] base, base_q, common_bias;
     always @(posedge clk) begin
         delayed_bias <= {delayed_bias[9*32-1:0],bias};
         sum01 <= broadcast[0] + broadcast[1];
@@ -213,18 +211,12 @@ module NpuArray (
         x_zero <= x_offset;
         product <= sum4 * x_zero;
         sum4_q <= sum4;
-        correction <= product;
-        even_correction <= product - {{2{sum4_q[10]}},sum4_q,7'd0};
-        if (valid_pipe[10]) begin
+        correction <= product - {{2{sum4_q[10]}},sum4_q,7'd0};
+        if (valid_pipe[10])
             base <= (first_pipe[10] ? $signed(delayed_bias[10*32-1 -: 32]) : base)
                     + {{12{correction[19]}},correction};
-            even_base <= (first_pipe[10] ? $signed(delayed_bias[10*32-1 -: 32]) : even_base)
-                         + {{12{even_correction[19]}},even_correction};
-        end
         base_q <= base;
-        even_base_q <= even_base;
-        common_bias <= capture ? even_base_q : next_bias;
-        next_bias <= capture ? base_q : common_bias;
+        if (capture) common_bias <= base_q;
     end
     wire signed [27:0] chain [0:128];
     assign chain[128] = 0;
@@ -287,8 +279,7 @@ module NpuArray (
         else if (shifting) result <= {{4{chain[0][27]}},chain[0]} + common_bias;
     end
 
-    // Share the only nontrivial multiple across seven unsigned base-4
-    // digits of a pair. The last digit carries the sign of the odd row.
+    // Share the only nontrivial multiple across eight base-4 digits.
     function signed [10:0] digit;
         input [1:0] index;
         input signed [8:0] w;
@@ -312,13 +303,13 @@ module NpuArray (
         integer byte_idx;
         always @(posedge clk) begin
             for (byte_idx=0;byte_idx<4;byte_idx=byte_idx+1) begin
-                // Store x + 128 in the even row so the path from
+                // Store x + 128 in both rows so the path from
                 // the BRAM output to the DSP only concatenates bits.
                 if (wr_even[i][byte_idx])
                     even[addr][8*byte_idx+:8] <= data[8*byte_idx+:8] ^ 8'h80;
                 // Also initialize the odd lane of an unpaired final row.
                 if (wr_odd[i][byte_idx])
-                    odd[addr][8*byte_idx+:8] <= data[8*byte_idx+:8];
+                    odd[addr][8*byte_idx+:8] <= data[8*byte_idx+:8] ^ 8'h80;
             end
             if (read_enable[G]) begin
                 lo <= even[rd_word[G]];
@@ -330,43 +321,57 @@ module NpuArray (
         wire signed [16:0] p [0:7];
         for (j=0;j<4;j=j+1) begin : mul
             wire [7:0] x = lo_q[8*j +: 8];
-            wire signed [7:0] y = hi_q[8*j +: 8];
+            wire [7:0] y = hi_q[8*j +: 8];
             if (i < 55) begin : dsp
-                // (y * 131072 + x) * w. The unsigned x ranges from 0
-                // to 255. Its product fits in 17 signed bits, while y*w
-                // fits in 16. A negative low product borrows from the high.
+                // DSP48E1 sees a signed 25-bit input. The upper lane
+                // therefore needs +256*w for y >= 128 as well as the
+                // borrow from a negative low product. Both corrections
+                // fit in one addition, including w = +255 and -255.
                 reg signed [24:0] packed_x;
                 (* use_dsp="yes" *) reg signed [33:0] prod, prod_q;
-                reg signed [16:0] px;
-                reg signed [15:0] py;
+                reg signed [16:0] px, py;
+                reg signed [8:0] upper, upper_q;
+                reg high, was_zero, multiply;
+                wire zero_pair = !(|{x,y});
                 always @(posedge clk) begin
-                    if (dsp_input[G]) packed_x <= {y,9'b0,x};
-                    if (dsp_mul[G]) prod <= packed_x * broadcast[G*4+j];
-                    if (dsp_out[G]) prod_q <= prod;
+                    // The first zero seeds the product register. Following
+                    // zero pairs hold it, independently in each channel.
+                    if (dsp_input[G]) begin
+                        packed_x <= {y,9'b0,x};
+                        high <= y[7];
+                        multiply <= !zero_pair || !was_zero;
+                    end
+                    if (!rst_n) was_zero <= 0;
+                    else if (dsp_input[G]) was_zero <= zero_pair;
+                    if (dsp_mul[G]) begin
+                        if (multiply) prod <= packed_x * broadcast[G*4+j];
+                        upper <= high ? broadcast[G*4+j] : 9'd0;
+                    end
+                    if (dsp_out[G]) begin
+                        prod_q <= prod;
+                        upper_q <= upper;
+                    end
                     px <= prod_q[16:0];
-                    py <= prod_q[32:17] + {15'b0,prod_q[16]};
+                    py <= prod_q[33:17] + {upper_q,7'd0,prod_q[16]};
                 end
                 assign p[j] = px;
-                assign p[j+4] = {py[15],py};
+                assign p[j+4] = py;
             end else begin : fabric
 
                 // Four two-bit digits shorten each fabric multiplier.
-                // Only the highest digit of y is signed.
                 reg [7:0] sx, sy;
                 (* dont_touch="yes" *) reg signed [8:0] wx, wy;
                 wire signed [8:0] w = fabric_weight[G*4+j];
                 reg signed [10:0] triple;
-                reg signed [9:0] neg;
                 (* use_dsp="no" *) reg signed [10:0] x0, x1, x2, x3;
                 (* use_dsp="no" *) reg signed [10:0] y0, y1, y2, y3;
                 reg signed [12:0] xl, xh, yl, yh;
                 reg signed [16:0] px;
-                reg signed [15:0] py;
+                reg signed [16:0] py;
                 always @(posedge clk) begin
                     wx <= w;
                     wy <= w;
                     triple <= {{2{w[8]}},w} + {w[8],w,1'b0};
-                    neg <= -$signed({w[8],w});
                     sx <= x;
                     sy <= y;
                     x0 <= digit(sx[1:0],wx,triple);
@@ -376,21 +381,16 @@ module NpuArray (
                     y0 <= digit(sy[1:0],wy,triple);
                     y1 <= digit(sy[3:2],wy,triple);
                     y2 <= digit(sy[5:4],wy,triple);
-                    case (sy[7:6])
-                        2'd0: y3 <= 0;
-                        2'd1: y3 <= {{2{wy[8]}},wy};
-                        2'd2: y3 <= {neg,1'b0};
-                        2'd3: y3 <= {neg[9],neg};
-                    endcase
+                    y3 <= digit(sy[7:6],wy,triple);
                     xl <= {{2{x0[10]}},x0} + {x1,2'b0};
                     xh <= {{2{x2[10]}},x2} + {x3,2'b0};
                     yl <= {{2{y0[10]}},y0} + {y1,2'b0};
                     yh <= {{2{y2[10]}},y2} + {y3,2'b0};
                     px <= {{4{xl[12]}},xl} + {xh,4'd0};
-                    py <= {{3{yl[12]}},yl} + {yh[11:0],4'd0};
+                    py <= {{4{yl[12]}},yl} + {yh,4'd0};
                 end
                 assign p[j] = px;
-                assign p[j+4] = {py[15],py};
+                assign p[j+4] = py;
             end
         end
         for (j=0;j<2;j=j+1) begin : row
@@ -398,10 +398,15 @@ module NpuArray (
             // beside its accumulator and serial register.
             (* dont_touch="yes" *) reg save_row, add_row, init_row, shift_row;
             localparam R = 2*i+j;
+            // Independently skip empty four-feature words for each
+            // token. Always initialize the first sum, even for zero.
+            wire [31:0] features = j == 0 ? lo_q : hi_q;
+            reg [4:0] live;
             always @(posedge clk) begin
+                live <= {live[3:0],|features};
                 save_row <= region_capture[i/8];
                 shift_row <= region_shift[i/8];
-                add_row <= region_step[i/8];
+                add_row <= region_step[i/8] && (region_first[i/8] || live[4]);
                 init_row <= region_first[i/8];
             end
             // |dot| <= 255 * 255 * 2048 < 2^27.

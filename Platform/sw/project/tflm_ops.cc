@@ -535,7 +535,27 @@ struct WeightStream {
   uint32_t offsets;
   uint32_t limits;
   int32_t multiplier;
+  bool split;
 };
+
+// Feed the last four columns of each tile while the NPU reads the first
+// 124 through its own AXI master. These are ordinary loads of immutable
+// model data. No activation or destination is accessed before the join.
+void SendVectorTails(const WeightStream& s) {
+  using Word = uint32_t __attribute__((__may_alias__));
+  for (int tile = 0; tile < s.cols; tile += 128) {
+    const auto* w = reinterpret_cast<const Word*>(s.original + (tile + 124) * 512);
+    for (int c = tile + 124; c < tile + 128; ++c) {
+      cfu_op0_hw(17, s.bias ? s.bias[c] : 0, 0);
+      for (int j = 0; j < 128; j += 8, w += 8) {
+        cfu_op0_hw(18, w[0], w[1]);
+        cfu_op0_hw(18, w[2], w[3]);
+        cfu_op0_hw(18, w[4], w[5]);
+        cfu_op0_hw(18, w[6], w[7]);
+      }
+    }
+  }
+}
 
 // The compressed stream contains both weights and bias. Only activation
 // pointers and ownership of the on-chip LayerNorm buffer vary at Eval.
@@ -551,7 +571,16 @@ bool RunStream(const WeightStream& s, int layout) {
   cfu_op0_hw(10, s.offsets, s.multiplier);
   cfu_op0_hw(11, s.limits, layout);
   BertOperands(input, s.packed, out, s.bias, owned);
-  if (cfu_op0_hw(12, shape, s.cols | (int(reuse) << 14))) return false;
+  const uint32_t config = s.cols | (int(reuse) << 14);
+  if (s.split) {
+    // Bit 25 selects an asynchronous single-row command. The join also
+    // waits for the last AXI write response and returns any DMA error.
+    cfu_op0_hw(12, shape | (1u << 25), config);
+    SendVectorTails(s);
+    if (cfu_op0_hw(19, 0, 0)) return false;
+  } else if (cfu_op0_hw(12, shape, config)) {
+    return false;
+  }
   bert::FinishGemmDma(layout == 1 ? out : layout == 3 ? input : nullptr);
   if (layout >= 1 && layout <= 3) bert::PackedGemmDone();
   return true;
@@ -575,7 +604,7 @@ bool RunFfn(const FfnRun& run) {
                   b.tensors[b.In(1, 2)].data.i32, b.Tensor(1).data.int8, 6);
 }
 bool EncodeTile(const uint8_t* src, const int32_t* bias, uint32_t* tile,
-                const uint32_t code[4][256]) {
+                const uint32_t code[4][256], int bytes) {
   if (bias) memcpy(tile, bias, 512);
   else memset(tile, 0, 512);
   uint32_t word = 0;
@@ -599,8 +628,8 @@ bool EncodeTile(const uint8_t* src, const int32_t* bias, uint32_t* tile,
             code[2][src[j + 2]] | code[3][src[j + 3]]) & 255u;
   };
   tile[next++] = tags(0) | (tags(4) << 8) | (tags(8) << 16) | (tags(12) << 24);
-  for (int j = 0; j < 65536; j += 4) {
-    const uint32_t header = j < 65520 ? tags(j + 16) : 0;
+  for (int j = 0; j < bytes; j += 4) {
+    const uint32_t header = j < bytes - 16 ? tags(j + 16) : 0;
     const uint32_t a = code[0][src[j]], b = code[1][src[j + 1]];
     const uint32_t c = code[2][src[j + 2]], d = code[3][src[j + 3]];
     const int ab = (a >> 30) + (b >> 30);
@@ -652,25 +681,29 @@ void PlanCompression(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int co
       if (t.type != kTfLiteInt32 || !t.data.i32 || !HasShape(t, {cols})) continue;
       bias = t.data.i32;
     }
+    const int rows = micro::GetTensorShape(&b.Tensor(0)).FlatSize() / cols;
+    const auto p = FullyConnectedParamsQuantized(
+        *static_cast<const OpDataFullyConnected*>(b.ops[0].node.user_data));
+    const bool split = rows == 1 && p.weights_offset == 0 &&
+                       plan[b.Out(0)].layout == 0 &&
+                       BertAligned(w.data.int8, bias, nullptr, nullptr);
     auto* dst = storage + used * kTileWords;
     int tile = 0;
     while (tile < tiles &&
            EncodeTile(w.data.uint8 + tile * 65536, bias ? bias + tile * 128 : nullptr,
-                      dst + tile * kTileWords, code)) ++tile;
+                      dst + tile * kTileWords, code, split ? 124 * 512 : 65536)) ++tile;
     // Publish the mapping only if every tile fits. Otherwise the original
     // row-major weights remain valid and the next matrix reuses this space.
     if (tile != tiles) continue;
-    int rows = micro::GetTensorShape(&b.Tensor(0)).FlatSize() / cols;
     auto& stream = streams[used / 4];
     stream = {w.data.int8, bias, reinterpret_cast<const int8_t*>(dst), rows, cols};
+    stream.split = split;
     // Shapes and quantization are final. Defer activation data pointers
     // until Eval because the memory planner still has to assign them.
     const auto& input = tensors[b.In(0)];
     if (input.type == kTfLiteInt8 && b.Tensor(0).dims->size &&
         b.Tensor(0).dims->data[b.Tensor(0).dims->size - 1] == cols &&
         micro::GetTensorShape(&input).FlatSize() == rows * 512) {
-      const auto p = FullyConnectedParamsQuantized(
-          *static_cast<const OpDataFullyConnected*>(b.ops[0].node.user_data));
       const int layout = plan[b.Out(0)].layout;
       if (rows > 0 && rows <= 128 && p.output_shift <= 0 && p.output_shift >= -31 &&
           (!layout || (layout <= 3 && rows == kTokens && cols == 512))) {
@@ -1252,7 +1285,8 @@ void tflite::bert::FinishGemmDma(const int8_t* resident) {
 const int8_t* tflite::bert::CompressedWeights(const int8_t* weights,
                                               const int32_t* bias, int rows, int cols) {
   const auto* s = active_gemm ? active_gemm->stream : nullptr;
-  return s && s->original == weights && s->bias == bias && s->rows == rows &&
+  // The ordinary blocking driver must never see a partial stream.
+  return s && !s->split && s->original == weights && s->bias == bias && s->rows == rows &&
                  s->cols == cols ? s->packed : nullptr;
 }
 #endif
