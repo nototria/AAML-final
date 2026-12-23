@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // Broadcast four centered weights to 128 rows. Each DSP multiplies
-// an unsigned activation and a signed difference by the same signed nine-bit weight.
+// an unsigned and a signed activation by the same signed nine-bit weight.
 module NpuArray (
     input clk, input rst_n,
     input load, input [6:0] load_row, input [8:0] load_word,
@@ -19,28 +19,6 @@ module NpuArray (
     reg [8:0] word_in, read_in;
     reg [3:0] mask_in;
     reg [31:0] data_in, weight_q;
-    // Each enabled byte of an odd row follows its matching even byte.
-    // READ_X and LayerNorm walk complete rows. FFN insert and restore
-    // walk down one column. Both use the same word address for a pair.
-    // The temporary row need only remember those bytes that the next
-    // odd write enables. Each FFN column writes a matching mask.
-    (* ram_style="block" *) reg [31:0] previous [0:511];
-    reg [31:0] previous_in;
-    always @(posedge clk) begin
-        if (load && !load_row[0]) previous[load_word] <= load_data;
-        if (load && load_row[0]) previous_in <= previous[load_word];
-    end
-    // Use each BRAM's parity bits to carry the presence of an even
-    // activation or the sign of the exact nine-bit odd difference.
-    wire [35:0] encoded;
-    genvar byte_lane;
-    generate for (byte_lane=0;byte_lane<4;byte_lane=byte_lane+1) begin : encode
-        wire signed [7:0] a0 = previous_in[8*byte_lane+:8];
-        wire signed [7:0] a1 = data_in[8*byte_lane+:8];
-        wire signed [8:0] difference = a1 - a0;
-        wire [7:0] shifted = a1 ^ 8'h80;
-        assign encoded[9*byte_lane+:9] = row_in[0] ? difference : {|shifted,shifted};
-    end endgenerate
     reg signed [8:0] weight_offset;
     reg [9:0] first_only;
     reg [12:0] valid_pipe, first_pipe, last_pipe;
@@ -66,32 +44,58 @@ module NpuArray (
 
     wire [3:0] wr_even [0:63], wr_odd [0:63];
     wire [8:0] wr_word [0:31], rd_word [0:31];
-    wire [35:0] wr_data [0:31], wr_delta [0:31];
+    wire [31:0] wr_data [0:31];
     wire [7:0] region_capture, region_step, region_first;
     wire [7:0] region_shift, region_relay, start_shift;
     assign start_shift[0] = 0;
     wire [31:0] read_enable, dsp_input, dsp_mul, dsp_out;
     wire signed [8:0] broadcast [0:127], fabric_weight [0:127];
+    // Move one address and four centered weights along the array.
+    // Region S receives the same operands as its neighbor one cycle later.
+    // Hold the input on a stall. Only a valid launch clocks each DSP.
+    reg [8:0] row_addr [0:7];
+    reg [31:0] raw_q;
+    reg signed [8:0] offset_q;
+    wire signed [8:0] weight_tap [0:31];
+    always @(posedge clk) begin
+        raw_q <= weight_q;
+        offset_q <= weight_offset;
+        row_addr[0] <= read_in;
+    end
+    generate
+        for (delay=1;delay<8;delay=delay+1) begin : address_pipe
+            always @(posedge clk) row_addr[delay] <= row_addr[delay-1];
+        end
+        for (lane=0;lane<4;lane=lane+1) begin : weights
+            // The first region consumes its fabric operand at stage 5.
+            // Each DSP has one additional local input register at stage 6.
+            reg signed [8:0] centered, w3, w4;
+            always @(posedge clk) begin
+                centered <= $signed(raw_q[8*lane+:8]) + offset_q;
+                w3 <= centered;
+                w4 <= w3;
+            end
+            for (delay=0;delay<8;delay=delay+1) begin : hop
+                (* dont_touch="yes" *) reg signed [8:0] data;
+                if (delay == 0) always @(posedge clk) data <= w4;
+                else always @(posedge clk) data <= weight_tap[(delay-1)*4+lane];
+                assign weight_tap[delay*4+lane] = data;
+            end
+        end
+    endgenerate
     generate for (i=0;i<4;i=i+1) begin : quadrant
         (* dont_touch="yes" *) reg [4:0] row_q;
-        (* dont_touch="yes" *) reg [8:0] word_q, read_q;
+        (* dont_touch="yes" *) reg [8:0] word_q;
         (* dont_touch="yes" *) reg [3:0] mask_q;
-        (* dont_touch="yes" *) reg [35:0] data_q;
-        (* dont_touch="yes" *) reg [31:0] raw_weight;
-        (* dont_touch="yes" *) reg signed [8:0] w_off;
+        (* dont_touch="yes" *) reg [31:0] data_q;
         (* dont_touch="yes" *) reg capture_q, add_q, init_q;
         always @(posedge clk) begin
             if (row_in[6:5] == i && |mask_in) begin
                 row_q <= row_in[4:0];
                 word_q <= word_in;
-                data_q <= encoded;
+                data_q <= data_in;
             end
             mask_q <= row_in[6:5] == i ? mask_in : 4'd0;
-            if (i == 0 || !first_only[0]) begin
-                read_q <= read_in;
-                raw_weight <= weight_q;
-                w_off <= weight_offset;
-            end
             add_q <= valid_pipe[8] && (i == 0 || !first_only[8]);
             init_q <= first_pipe[8];
             capture_q <= last_pipe[9] && (i == 0 || !first_only[9]);
@@ -100,28 +104,23 @@ module NpuArray (
             (* dont_touch="yes" *) reg [3:0] row_r;
             (* dont_touch="yes" *) reg [8:0] word_r, read_r;
             (* dont_touch="yes" *) reg [3:0] mask_r;
-            (* dont_touch="yes" *) reg [35:0] data_r, delta_r;
+            (* dont_touch="yes" *) reg [31:0] data_r;
             (* dont_touch="yes" *) reg capture_r, add_r, init_r;
-            wire signed [8:0] local_weight [0:3];
             // Each 16-row region starts one cycle after its neighbor. Data
             // can drain at the original rate: region S is first needed
             // after 16*S cycles. Do not delay the load port or serial links.
             localparam S = 2*i+j;
-            wire [52:0] launch [0:S];
-            assign launch[0] = {read_q,raw_weight,w_off,add_q,init_q,capture_q};
-            wire [8:0] local_addr;
-            wire [31:0] local_raw;
-            wire signed [8:0] local_off;
+            wire [2:0] launch [0:S];
+            assign launch[0] = {add_q,init_q,capture_q};
             wire local_add, local_init, local_capture;
-            assign {local_addr,local_raw,local_off,local_add,local_init,local_capture} = launch[S];
+            assign {local_add,local_init,local_capture} = launch[S];
             wire [1:0] fire [0:S];
             assign fire[0] = {valid_pipe[2],first_only[2]};
             for (delay=0; delay<S; delay=delay+1) begin : stagger
-                reg [52:0] stage;
+                reg [2:0] stage;
                 reg [1:0] enable;
                 always @(posedge clk) begin
-                    stage[2:0] <= rst_n ? launch[delay][2:0] : 3'd0;
-                    stage[52:3] <= launch[delay][52:3];
+                    stage <= rst_n ? launch[delay] : 3'd0;
                     enable <= rst_n ? fire[delay] : 0;
                 end
                 assign launch[delay+1] = stage;
@@ -131,12 +130,9 @@ module NpuArray (
                 if (row_q[4] == j[0] && |mask_q) begin
                     row_r <= row_q[3:0];
                     word_r <= word_q;
-                    if (!row_q[0]) data_r <= data_q;
-                    // An even row seeds a zero difference. This also
-                    // duplicates the last input for odd row counts.
-                    delta_r <= row_q[0] ? data_q : 36'd0;
+                    data_r <= data_q;
                 end
-                read_r <= local_addr;
+                read_r <= row_addr[S];
                 mask_r <= row_q[4] == j[0] ? mask_q : 4'd0;
                 add_r <= local_add;
                 init_r <= local_init;
@@ -164,21 +160,13 @@ module NpuArray (
             if (S < 7) assign start_shift[S+1] = advance;
             assign region_shift[S] = active;
             assign region_relay[S] = passed;
-            for (lane=0;lane<4;lane=lane+1) begin : word
-                (* dont_touch="yes" *) reg signed [8:0] centered, relay;
-                always @(posedge clk) begin
-                    centered <= $signed(local_raw[8*lane+:8]) + local_off;
-                    relay <= centered;
-                end
-                assign local_weight[lane] = relay;
-            end
             assign region_capture[2*i+j] = capture_r;
             assign region_step[2*i+j] = add_r;
             assign region_first[2*i+j] = init_r;
             for (k=0;k<4;k=k+1) begin : group
                 localparam G = i*8 + j*4 + k;
                 (* dont_touch="yes" *) reg [8:0] word_g, read_g;
-                (* dont_touch="yes" *) reg [35:0] data_g, delta_g;
+                (* dont_touch="yes" *) reg [31:0] data_g;
                 (* dont_touch="yes" *) reg read_en;
                 // Align the BRAM and DSP register enables locally. Only
                 // the first group needs operands on a single-row command.
@@ -190,8 +178,7 @@ module NpuArray (
                 always @(posedge clk) begin
                     if (row_r[3:2] == k && |mask_r) begin
                         word_g <= word_r;
-                        if (!row_r[0]) data_g <= data_r;
-                        delta_g <= delta_r;
+                        data_g <= data_r;
                     end
                     if (G == 0 || !fire[S][0]) read_g <= read_r;
                     read_en <= fire[S][1] && (G == 0 || !fire[S][0]);
@@ -215,17 +202,10 @@ module NpuArray (
                 assign wr_word[G] = word_g;
                 assign rd_word[G] = read_g;
                 assign wr_data[G] = data_g;
-                assign wr_delta[G] = delta_g;
                 for (lane=0;lane<4;lane=lane+1) begin : weight
-                    // The memory output register, packing and DSP input
-                    // stage are balanced by three local weight registers.
-                    (* dont_touch="yes" *) reg signed [8:0] w4, w5;
+                    wire signed [8:0] w5 = weight_tap[4*S+lane];
                     reg signed [8:0] w6;
-                    always @(posedge clk) begin
-                        if (read_en) w4 <= local_weight[lane];
-                        if (en4) w5 <= w4;
-                        if (en5) w6 <= w5;
-                    end
+                    always @(posedge clk) if (en5) w6 <= w5;
                     assign broadcast[4*G+lane] = w6;
                     assign fabric_weight[4*G+lane] = w5;
                 end
@@ -249,10 +229,12 @@ module NpuArray (
     reg signed [9:0] sum01, sum23;
     reg signed [10:0] sum4, sum4_q;
     reg signed [8:0] x_zero;
-    // Even rows store x + 128. Subtract 128 times the sum of
-    // the centered weights once per output column.
-    reg signed [19:0] product, correction;
-    reg signed [31:0] base, base_q, common_bias;
+    // Even rows use x + 128 to remove the carry chain before every DSP.
+    // Compensate once per four weights and alternate the two bias sums
+    // as pairs shift out, starting with the even row at each capture.
+    reg signed [19:0] product, correction, even_correction;
+    reg signed [31:0] base, base_q, even_base, even_base_q;
+    reg signed [31:0] common_bias, next_bias;
     always @(posedge clk) begin
         delayed_bias <= {delayed_bias[9*32-1:0],bias};
         sum01 <= broadcast[0] + broadcast[1];
@@ -261,12 +243,18 @@ module NpuArray (
         x_zero <= x_offset;
         product <= sum4 * x_zero;
         sum4_q <= sum4;
-        correction <= product - {{2{sum4_q[10]}},sum4_q,7'd0};
-        if (valid_pipe[10])
+        correction <= product;
+        even_correction <= product - {{2{sum4_q[10]}},sum4_q,7'd0};
+        if (valid_pipe[10]) begin
             base <= (first_pipe[10] ? $signed(delayed_bias[10*32-1 -: 32]) : base)
                     + {{12{correction[19]}},correction};
+            even_base <= (first_pipe[10] ? $signed(delayed_bias[10*32-1 -: 32]) : even_base)
+                         + {{12{even_correction[19]}},even_correction};
+        end
         base_q <= base;
-        if (capture) common_bias <= base_q;
+        even_base_q <= even_base;
+        common_bias <= capture ? even_base_q : next_bias;
+        next_bias <= capture ? base_q : common_bias;
     end
     wire signed [27:0] chain [0:128];
     assign chain[128] = 0;
@@ -301,11 +289,11 @@ module NpuArray (
     // No bias is present in Q*K. The fully corrected dot is bounded by
     // 64*255*255 < 2^22, so the low 23 bits give its exact signed value.
     wire signed [22:0] minimum [0:7], maximum [0:7];
-    wire [26:0] scan_ctl [0:7];
-    assign scan_ctl[0] = {scan_row[0],collecting,first_col && scan_row == 0,scan_row < 13,common_bias[22:0]};
+    wire [25:0] scan_ctl [0:7];
+    assign scan_ctl[0] = {collecting,first_col && scan_row == 0,scan_row < 13,common_bias[22:0]};
     generate for (k=0;k<8;k=k+1) begin : extrema
         if (k != 0) begin : scan_delay
-            reg [26:0] q;
+            reg [25:0] q;
             always @(posedge clk)
                 if (!rst_n || !scan) q <= 0;
                 else q <= scan_ctl[k-1];
@@ -314,10 +302,7 @@ module NpuArray (
         reg signed [22:0] dot, small_dot, large_dot;
         reg fresh, sample_valid;
         always @(posedge clk) begin
-            // Each head starts with an even row. Add the odd row's
-            // difference to the previous corrected dot, modulo 2^23.
-            if (scan_ctl[k][25])
-                dot <= chain[16*k][22:0] + (scan_ctl[k][26] ? dot : scan_ctl[k][22:0]);
+            if (scan_ctl[k][25]) dot <= chain[16*k][22:0] + scan_ctl[k][22:0];
             fresh <= scan_ctl[k][24];
             sample_valid <= scan_ctl[k][25] && (k < 7 || scan_ctl[k][23]);
             if (sample_valid) begin
@@ -338,15 +323,11 @@ module NpuArray (
         result_valid <= rst_n && (shifting || send_q);
         if (send_q)
             result <= send_max ? {{9{upper_q[22]}},upper_q} : {{9{lower_q[22]}},lower_q};
-        // On even rows the array produced (x + 128) * w. On odd
-        // rows it produced (y - x) * w, so reuse the previous result
-        // as that row's bias. A single-row drain always starts even.
-        else if (shifting)
-            result <= {{4{chain[0][27]}},chain[0]} + (drain[0] ? result : common_bias);
+        else if (shifting) result <= {{4{chain[0][27]}},chain[0]} + common_bias;
     end
 
-    // The seven low unsigned digits share three times the weight.
-    // The most significant digit of the difference is signed.
+    // Share the only nontrivial multiple across seven unsigned base-4
+    // digits of a pair. The last digit carries the sign of the odd row.
     function signed [10:0] digit;
         input [1:0] index;
         input signed [8:0] w;
@@ -363,17 +344,20 @@ module NpuArray (
 
     generate for (i=0;i<64;i=i+1) begin : pair
         localparam G = i/2;
-        (* ram_style = "block" *) reg [35:0] even [0:511], odd [0:511];
-        reg [35:0] lo,hi,lo_q,hi_q;
+        (* ram_style = "block" *) reg [31:0] even [0:511], odd [0:511];
+        reg [31:0] lo,hi,lo_q,hi_q;
         wire [8:0] addr = wr_word[G];
-        wire [35:0] data = wr_data[G], delta = wr_delta[G];
+        wire [31:0] data = wr_data[G];
         integer byte_idx;
         always @(posedge clk) begin
             for (byte_idx=0;byte_idx<4;byte_idx=byte_idx+1) begin
+                // Store x + 128 in the even row so the path from
+                // the BRAM output to the DSP only concatenates bits.
                 if (wr_even[i][byte_idx])
-                    even[addr][9*byte_idx+:9] <= data[9*byte_idx+:9];
+                    even[addr][8*byte_idx+:8] <= data[8*byte_idx+:8] ^ 8'h80;
+                // Also initialize the odd lane of an unpaired final row.
                 if (wr_odd[i][byte_idx])
-                    odd[addr][9*byte_idx+:9] <= delta[9*byte_idx+:9];
+                    odd[addr][8*byte_idx+:8] <= data[8*byte_idx+:8];
             end
             if (read_enable[G]) begin
                 lo <= even[rd_word[G]];
@@ -384,56 +368,50 @@ module NpuArray (
         end
         wire signed [16:0] p [0:7];
         for (j=0;j<4;j=j+1) begin : mul
-            wire [7:0] x = lo_q[9*j +: 8];
-            wire signed [8:0] y = hi_q[9*j +: 9];
+            wire [7:0] x = lo_q[8*j +: 8];
+            wire signed [7:0] y = hi_q[8*j +: 8];
             if (i%8 != 7 && i != 62) begin : dsp
-                // For unsigned x and signed y, |x*w| < 65536, so
-                // x*w borrows exactly one high unit iff x != 0 and w < 0.
-                // Align that bit with both DSP registers, including stalls.
+                // (y * 131072 + x) * w. The unsigned x ranges from 0
+                // to 255. Its product fits in 17 signed bits, while y*w
+                // fits in 16. A negative low product borrows from the high.
                 reg signed [24:0] packed_x;
-                (* use_dsp="yes" *) reg signed [32:0] prod, prod_q;
-                reg signed [16:0] px, py;
-                reg present, borrow, borrow_q;
+                (* use_dsp="yes" *) reg signed [33:0] prod, prod_q;
+                reg signed [16:0] px;
+                reg signed [15:0] py;
                 always @(posedge clk) begin
-                    if (dsp_input[G]) begin
-                        packed_x <= {y,8'b0,x};
-                        present <= lo_q[9*j+8];
-                    end
-                    if (dsp_mul[G]) begin
-                        prod <= packed_x * broadcast[G*4+j];
-                        borrow <= present && broadcast[G*4+j][8];
-                    end
-                    if (dsp_out[G]) begin
-                        prod_q <= prod;
-                        borrow_q <= borrow;
-                    end
-                    px <= {borrow_q,prod_q[15:0]};
-                    py <= prod_q[32:16] + {16'd0,borrow_q};
+                    if (dsp_input[G]) packed_x <= {y,9'b0,x};
+                    if (dsp_mul[G]) prod <= packed_x * broadcast[G*4+j];
+                    if (dsp_out[G]) prod_q <= prod;
+                    px <= prod_q[16:0];
+                    py <= prod_q[32:17] + {15'b0,prod_q[16]};
                 end
                 assign p[j] = px;
-                assign p[j+4] = py;
+                assign p[j+4] = {py[15],py};
             end else begin : fabric
 
                 // Four two-bit digits shorten each fabric multiplier.
-                reg [7:0] sx;
-                reg [8:0] sy;
+                // Only the highest digit of y is signed.
+                reg [7:0] sx, sy;
                 (* dont_touch="yes" *) reg signed [8:0] wx, wy;
                 wire signed [8:0] w = fabric_weight[G*4+j];
-                reg signed [10:0] triple, ntriple;
+                reg signed [10:0] triple;
                 reg signed [9:0] neg;
                 (* use_dsp="no" *) reg signed [10:0] x0, x1, x2, x3;
                 (* use_dsp="no" *) reg signed [10:0] y0, y1, y2, y3;
                 reg signed [12:0] xl, xh, yl, yh;
                 reg signed [16:0] px;
-                reg signed [16:0] py;
+                reg signed [15:0] py;
                 always @(posedge clk) begin
-                    wx <= w;
-                    wy <= w;
-                    triple <= {{2{w[8]}},w} + {w[8],w,1'b0};
-                    neg <= -$signed({w[8],w});
-                    ntriple <= -$signed({{2{w[8]}},w}) - $signed({w[8],w,1'b0});
-                    sx <= x;
-                    sy <= y;
+                    // A shared tap also advances when only row zero
+                    // runs. Keep inactive fabric multipliers still.
+                    if (dsp_input[G]) begin
+                        wx <= w;
+                        wy <= w;
+                        triple <= {{2{w[8]}},w} + {w[8],w,1'b0};
+                        neg <= -$signed({w[8],w});
+                        sx <= x;
+                        sy <= y;
+                    end
                     x0 <= digit(sx[1:0],wx,triple);
                     x1 <= digit(sx[3:2],wx,triple);
                     x2 <= digit(sx[5:4],wx,triple);
@@ -441,27 +419,21 @@ module NpuArray (
                     y0 <= digit(sy[1:0],wy,triple);
                     y1 <= digit(sy[3:2],wy,triple);
                     y2 <= digit(sy[5:4],wy,triple);
-                    // The signed top digit is in [-4,3]. Its product
-                    // fits in 11 signed bits for every centered weight.
-                    case (sy[8:6])
-                        3'd0: y3 <= 0;
-                        3'd1: y3 <= {{2{wy[8]}},wy};
-                        3'd2: y3 <= {wy[8],wy,1'b0};
-                        3'd3: y3 <= triple;
-                        3'd4: y3 <= {neg[8:0],2'b0};
-                        3'd5: y3 <= ntriple;
-                        3'd6: y3 <= {neg,1'b0};
-                        3'd7: y3 <= {neg[9],neg};
+                    case (sy[7:6])
+                        2'd0: y3 <= 0;
+                        2'd1: y3 <= {{2{wy[8]}},wy};
+                        2'd2: y3 <= {neg,1'b0};
+                        2'd3: y3 <= {neg[9],neg};
                     endcase
                     xl <= {{2{x0[10]}},x0} + {x1,2'b0};
                     xh <= {{2{x2[10]}},x2} + {x3,2'b0};
                     yl <= {{2{y0[10]}},y0} + {y1,2'b0};
                     yh <= {{2{y2[10]}},y2} + {y3,2'b0};
                     px <= {{4{xl[12]}},xl} + {xh,4'd0};
-                    py <= {{4{yl[12]}},yl} + {yh,4'd0};
+                    py <= {{3{yl[12]}},yl} + {yh[11:0],4'd0};
                 end
                 assign p[j] = px;
-                assign p[j+4] = py;
+                assign p[j+4] = {py[15],py};
             end
         end
         for (j=0;j<2;j=j+1) begin : row
