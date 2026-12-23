@@ -415,7 +415,7 @@ module NPU (
         if (state == START_MAC) begin
             k_word <= 0;
             col <= 0;
-            mac_marker <= split_vector ? 8'd133 : first_marker;
+            mac_marker <= split_vector ? 8'd5 : first_marker;
             gap <= 8'd128;
         end else if (state == SUM_V) begin
             col <= col + 1'b1;
