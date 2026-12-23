@@ -78,7 +78,11 @@ module NpuFfn (
         words <= count[11:2] + {9'b0,|count[1:0]};
         // Select the wider stripes only after the expansion has settled.
         wide <= dual_width && count <= 12'd1024;
-        stripe64 <= dual_width && triple_width && count <= 12'd512;
+        // At <=256 active features, a 32-output panel has at most
+        // half as many read beats as clocks spent draining 128 rows.
+        // Start it sooner. Single-row commands benefit from wide reads.
+        stripe64 <= dual_width && triple_width && count <= 12'd512 &&
+                    (single_row || count > 12'd256);
         last_beat <= (stripe64 ? {count[8:0],4'b0000} :
                       wide ? {count[9:0],3'b000} : {count[10:0],2'b00}) - 1'b1;
         last_spill <= last_channel[8:2];
@@ -121,32 +125,60 @@ module NpuFfn (
     // reserving a third panel or writing into a bank still being read.
     reg [5:0] reserved;
     reg [9:0] issued;
-    wire [15:0] tight_word, small_word, large_word;
-    wire [9:0] tight_last, small_last, large_last;
+    wire [15:0] tight_word, small_word, medium_word, large_word;
+    wire [9:0] tight_last, small_last, medium_last, large_last;
     FfnRanges #(.GAP(0)) tight(clk, rst_n, begin_first, complete, take,
         channel, issued, tight_word, tight_last);
-    FfnRanges #(.GAP(1)) small_gaps(clk, rst_n, begin_first, complete, take,
+    FfnRanges #(.GAP(1),.LIMIT(3)) small_gaps(clk, rst_n, begin_first, complete, take,
         channel, issued, small_word, small_last);
+    FfnRanges #(.GAP(2),.LIMIT(5)) medium_gaps(clk, rst_n, begin_first, complete, take,
+        channel, issued, medium_word, medium_last);
     FfnRanges #(.GAP(5)) large_gaps(clk, rst_n, begin_first, complete, take,
         channel, issued, large_word, large_last);
 
-    // Estimate the service rate from the first 512 returned words.
-    // Change lists only between panels so the address sequence and
-    // the number of useful words stay independent of backpressure.
+    // Estimate service time per outstanding burst. A registered AXI
+    // address can wait for the target after the panel grant, so round
+    // the grant count down to 2, 4 or 8. Count longer response gaps
+    // separately to catch contention after the initial read.
+    // The two intermediate lists join holes at the end of short runs.
+    // Long runs already cover the latency of subsequent requests.
+    // Change lists only between panels. All lists produce the same
+    // useful weights in the same order, regardless of backpressure.
     reg [1:0] mode, preference;
     reg [9:0] samples;
-    reg [10:0] elapsed;
+    // Ignore the first idle cycle in each gap. Repeated short AXI
+    // bubbles are a weaker signal than waiting for the next burst.
+    reg [9:0] gaps;
+    reg [7:0] latency;
+    reg [3:0] capacity;
+    reg stalled;
     reg [9:0] last_run;
+    wire [7:0] per_read = capacity[3] ? {3'd0,latency[7:3]} :
+                          capacity[2] ? {2'd0,latency[7:2]} :
+                                        {1'b0,latency[7:1]};
+    reg slow, slower, slowest;
     always @(posedge clk) begin
+        stalled <= !read;
+        slow    <= per_read >= (wide ? 12 : 9);
+        slower  <= per_read >= (wide ? 20 : 12);
+        slowest <= per_read >= (wide ? 32 : 24);
         if (start || !rst_n) begin
             preference <= 0;
             samples <= 0;
-            elapsed <= 0;
+            gaps <= 0;
+            capacity <= 0;
+            latency <= 0;
         end else if (stream && !samples[9] && !stripe64) begin
+            if (samples == 0) begin
+                if (grant) capacity <= capacity + 1'b1;
+                if (capacity != 0 && !(&latency)) latency <= latency + 1'b1;
+            end
             if (read) samples <= samples + 1'b1;
-            if (samples != 0 && !(&elapsed)) elapsed <= elapsed + 1'b1;
+            if (samples != 0 && !read && stalled && !(&gaps)) gaps <= gaps + 1'b1;
             if (samples == 511 && read)
-                preference <= elapsed >= 1536 ? 2 : elapsed >= 768 ? 1 : 0;
+                preference <= slowest || gaps >= 992 ? 3 :
+                              slower || gaps >= 640 ? 2 :
+                              slow || gaps >= 160 ? 1 : 0;
         end
     end
     reg [12:0] returned;
@@ -190,7 +222,8 @@ module NpuFfn (
     always @(posedge clk) begin
         case (mode)
             1: begin range_word <= small_word; last_run <= small_last; end
-            2: begin range_word <= large_word; last_run <= large_last; end
+            2: begin range_word <= medium_word; last_run <= medium_last; end
+            3: begin range_word <= large_word; last_run <= large_last; end
             default: begin range_word <= tight_word; last_run <= tight_last; end
         endcase
         lookup_valid <= stream && !grant;
@@ -351,7 +384,7 @@ endmodule
 // Build an ordered list of active ranges within each aligned group of
 // 32 channels. Short holes can be fetched as part of a single burst.
 // The densest list has 16 disjoint ranges per group, or 1024 in total.
-module FfnRanges #(parameter GAP=0) (
+module FfnRanges #(parameter GAP=0, parameter LIMIT=31) (
     input clk, input rst_n, input begin_first, input complete, input take,
     input [10:0] channel, input [9:0] issued,
     output reg [15:0] range_word, output reg [9:0] last_run
@@ -360,7 +393,11 @@ module FfnRanges #(parameter GAP=0) (
     wire [GAP+1:0] shifted = {recent,take};
     reg [10:0] previous;
     reg [9:0] runs;
-    wire extend = |recent;
+    // Track span separately: a gap may extend only a short run.
+    // Consecutive active features are always combined.
+    reg [LIMIT-1:0] starts;
+    wire extend = recent[0] || (|recent && (LIMIT == 31 || (|starts)));
+    wire [LIMIT:0] started = {starts, take && !extend};
     wire [10:0] first = extend ? previous : channel;
     wire [4:0] distance = channel[4:0] - first[4:0];
     reg write;
@@ -370,9 +407,11 @@ module FfnRanges #(parameter GAP=0) (
     always @(posedge clk) begin
         if (begin_first) begin
             recent <= 0;
+            starts <= 0;
             runs <= 0;
         end else if (complete) begin
             recent <= (&channel[4:0]) ? 0 : shifted[GAP:0];
+            starts <= started[LIMIT-1:0];
             if (take && !extend) begin
                 previous <= channel;
                 runs <= runs + 1'b1;
