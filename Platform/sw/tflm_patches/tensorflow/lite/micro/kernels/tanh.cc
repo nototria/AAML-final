@@ -192,7 +192,21 @@ TfLiteStatus TanhEval(TfLiteContext* context, TfLiteNode* node) {
       const int size = tflite::micro::GetTensorShape(input).FlatSize();
       const auto* src = input->data.uint8;
       auto* dst = output->data.int8;
-      for (int i = 0; i < size; ++i) dst[i] = data.values[src[i]];
+      // Pack four LUT results per store on the little-endian RV32 core.
+      int i = 0;
+#ifdef __riscv
+      if ((reinterpret_cast<uintptr_t>(dst) & 3) == 0) {
+        auto* table = reinterpret_cast<const uint8_t*>(data.values);
+        auto* dest = static_cast<uint8_t*>(__builtin_assume_aligned(dst, 4));
+        for (; i + 4 <= size; i += 4) {
+          const uint32_t a = table[src[i]], b = table[src[i + 1]];
+          const uint32_t c = table[src[i + 2]], d = table[src[i + 3]];
+          uint32_t word = a | (b << 8) | (c << 16) | (d << 24);
+          __builtin_memcpy(dest + i, &word, sizeof(word));
+        }
+      }
+#endif
+      for (; i < size; ++i) dst[i] = data.values[src[i]];
       return kTfLiteOk;
     } break;
     default:

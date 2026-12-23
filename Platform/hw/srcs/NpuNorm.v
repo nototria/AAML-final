@@ -33,30 +33,121 @@ module NormByteTable #(parameter BITS=16) (
     end
 endmodule
 
+// The first 96 words contain six lossless tables of signed 64-bit
+// terms. While DMA fills the other LUTs, reconstruct one term per
+// clock in signed input order, with six setup clocks per table.
+module NormExpand (
+    input clk, input rst_n, input start, input load, input [31:0] data,
+    output reg valid, output reg [10:0] index, output [63:0] value
+);
+    (* ram_style="distributed" *) reg [31:0] records [0:95];
+    reg [6:0] count;
+    reg [2:0] series;
+    reg [8:0] pos;
+    reg busy;
+    // Positions -6..-1 select metadata words 10..15. Otherwise
+    // the upper bits of the index select a 32-bit selector word.
+    wire [3:0] offset = pos[8] ? pos[3:0] : {1'b0,pos[7:5]};
+    always @(posedge clk) begin
+        if (!rst_n || start) begin
+            count <= 0;
+            busy <= 0;
+        end else if (load && count != 96) begin
+            records[count] <= data;
+            count <= count + 1'b1;
+            if (count == 95) begin
+                busy <= 1;
+                pos <= -9'd6;
+                series <= 0;
+            end
+        end else if (busy) begin
+            pos <= pos + 1'b1;
+            if (pos == 255) begin
+                if (series == 5) busy <= 0;
+                else begin
+                    series <= series + 1'b1;
+                    pos <= -9'd6;
+                end
+            end
+        end
+    end
+
+    reg [31:0] word;
+    reg [3:0] field;
+    reg [10:0] key;
+    reg active, selected, choose, emit, first;
+    reg [63:0] base, d0, d1, step;
+    reg [10:0] key_sel, key_q;
+    always @(posedge clk) begin
+        active <= rst_n && busy;
+        if (busy) begin
+            word <= records[{series,offset}];
+            field <= offset;
+            key <= {series,pos[7:0]};
+        end
+        if (active) case (field)
+            10: base[31:0] <= word;
+            11: base[63:32] <= word;
+            12: d0[31:0] <= word;
+            13: d0[63:32] <= word;
+            14: d1[31:0] <= word;
+            15: d1[63:32] <= word;
+            default: ;
+        endcase
+        selected <= rst_n && active && !field[3];
+        choose <= word[key[4:0]];
+        key_sel <= key;
+        emit <= rst_n && selected;
+        first <= key_sel[7:0] == 0;
+        key_q <= key_sel ^ 11'h080;
+        step <= key_sel[7:0] == 0 ? base : choose ? d1 : d0;
+    end
+
+    // Delay the high half of the accumulator by one clock, so its
+    // carry-in and the low half of the result are already registered.
+    reg [32:0] low;
+    reg [31:0] high, upper, low_q;
+    reg clear, emit_q;
+    reg [10:0] key_qq;
+    always @(posedge clk) begin
+        if (emit) low <= (first ? 33'b0 : {1'b0,low[31:0]}) + {1'b0,step[31:0]};
+        clear <= first;
+        upper <= step[63:32];
+        if (emit_q) high <= (clear ? 32'b0 : high) + upper + {31'd0,low[32]};
+        low_q <= low[31:0];
+        key_qq <= key_q;
+        index <= key_qq;
+        emit_q <= rst_n && emit;
+        valid <= rst_n && emit_q;
+    end
+    assign value = {high,low_q};
+endmodule
+
 // Each value is the input rescaled by the reference kernel, multiplied by
 // the Q31 output multiplier. Subtraction uses a negated second table.
 module NormTerms (
-    input clk, input enable, input load, input [8:0] index, input [31:0] data,
+    input clk, input enable, input load, input [7:0] index, input [63:0] data,
     input [15:0] keys, output reg [63:0] x, y
 );
     (* ram_style="block" *) reg [31:0] lo [0:255];
     (* ram_style="block" *) reg [31:0] hi [0:255];
     reg [7:0] addr0, addr1;
-    reg write_lo, write_hi, active;
+    reg write_en, active;
     reg [63:0] read_a, read_b;
     // Keep the input stage beside each table instead of sharing
     // one register across all six rescaling memories.
-    (* dont_touch="yes" *) reg [31:0] wd;
+    (* dont_touch="yes" *) reg [63:0] wd;
     always @(posedge clk) begin
-        addr0 <= load ? index[8:1] : keys[7:0];
+        addr0 <= load ? index : keys[7:0];
         addr1 <= keys[15:8];
-        write_lo <= load && !index[0];
-        write_hi <= load && index[0];
+        write_en <= load;
         active <= enable || load;
         if (load) wd <= data;
         if (active) begin
-            if (write_lo) lo[addr0] <= wd;
-            if (write_hi) hi[addr0] <= wd;
+            if (write_en) begin
+                lo[addr0] <= wd[31:0];
+                hi[addr0] <= wd[63:32];
+            end
             read_a <= {hi[addr0],lo[addr0]};
             read_b <= {hi[addr1],lo[addr1]};
         end
@@ -69,14 +160,14 @@ endmodule
 // long carry chain and preserve both TFLM rounding steps. Prepare checks
 // the common output shift -18 and full INT8 activation range.
 module NormAdd (
-    input clk, input enable, input load, input [9:0] index, input [31:0] data,
+    input clk, input enable, input load, input [8:0] index, input [63:0] data,
     input signed [7:0] zero,
     input [15:0] a, b, output [15:0] value
 );
     wire [63:0] lhs [0:1];
     wire [63:0] rhs [0:1];
-    NormTerms left_terms(clk, enable, load && !index[9], index[8:0], data, a, lhs[0], lhs[1]);
-    NormTerms right_terms(clk, enable, load && index[9], index[8:0], data, b, rhs[0], rhs[1]);
+    NormTerms left_terms(clk, enable, load && !index[8], index[7:0], data, a, lhs[0], lhs[1]);
+    NormTerms right_terms(clk, enable, load && index[8], index[7:0], data, b, rhs[0], rhs[1]);
     genvar i;
     generate for (i=0; i<2; i=i+1) begin : lane
         reg [30:0] lo;
@@ -285,11 +376,11 @@ module NpuNorm (
             wd <= data;
         end
         if (param) case (addr)
-            22400: mul0 <= wd;
-            22401: cfg0 <= wd;
-            22402: mul1 <= wd;
-            22403: cfg1 <= wd;
-            22404: zeros <= wd;
+            17280: mul0 <= wd;
+            17281: cfg0 <= wd;
+            17282: mul1 <= wd;
+            17283: cfg1 <= wd;
+            17284: zeros <= wd;
             default: ;
         endcase
     end
@@ -312,7 +403,11 @@ module NpuNorm (
     wire [15:0] beta_pair = upper ? beta_word[31:16] : beta_word[15:0];
 
     wire [15:0] added, squared, factor, scaled_x, scaled_mean, shifted;
-    NormAdd add_in(clk, advance, param && addr[14:10] == 18, addr[9:0], wd,
+    wire term_we;
+    wire [10:0] term_key;
+    wire [63:0] term_data;
+    NormExpand expand(clk, rst_n, start, param, wd, term_we, term_key, term_data);
+    NormAdd add_in(clk, advance, term_we && term_key[10:9] == 0, term_key[8:0], term_data,
                    zeros[7:0], a_pair, b_pair, added);
     // Squared differences and FFN never run concurrently. Split
     // the 64 KiB table into four banks so one FFN read gathers a
@@ -333,7 +428,7 @@ module NpuNorm (
         assign ffn_out[i*8+:8] = lut[i][15:8];
     end endgenerate
     assign squared = lut[sa3];
-    NormByteTable #(.BITS(13)) gamma(clk, advance, advance, param && addr[14:11] == 8,
+    NormByteTable #(.BITS(13)) gamma(clk, advance, advance, param && addr[14:11] == 7,
                                     addr[10:0], wd, {root[6:0],codes[5:0]},
                                     {root[6:0],codes[13:8]}, factor);
 
@@ -349,7 +444,7 @@ module NpuNorm (
     end
     NormMul mul_x(clk, mul0, cfg0, x_delay[4*16-1 -: 16], factor, scaled_x);
     NormMul mul_mean(clk, mul1, cfg1, {2{prev_mean}}, factor, scaled_mean);
-    NormAdd sub(clk, advance, param && addr[14:10] == 19, addr[9:0], wd,
+    NormAdd sub(clk, advance, term_we && term_key[10:9] == 1, term_key[8:0], term_data,
                 zeros[15:8], beta_delay[16*16-1 -: 16], scaled_mean, shifted);
     // The final valid pair grants permission to reuse the input bank.
     // Align the output to a 40-clock affine pipeline.
@@ -357,12 +452,12 @@ module NpuNorm (
     reg [6*16-1:0] output_delay;
     always @(posedge clk) output_delay <= {output_delay[5*16-1:0],normalized};
     assign value = output_delay[6*16-1 -: 16];
-    NormAdd add_out(clk, advance, param && addr[14:10] == 20, addr[9:0], wd,
+    NormAdd add_out(clk, advance, term_we && term_key[10:9] == 2, term_key[8:0], term_data,
                     zeros[23:16], scaled_delay[8*16-1 -: 16], shifted, normalized);
 
-    NormMean first_mean(clk, param && addr[14:8] == 84, addr[7:0], wd[17:0],
+    NormMean first_mean(clk, param && addr[14:8] == 64, addr[7:0], wd[17:0],
                         rst_n, write_row, added, mean);
-    NormMean second_mean(clk, param && addr[14:8] == 85, addr[7:0], wd[17:0],
+    NormMean second_mean(clk, param && addr[14:8] == 65, addr[7:0], wd[17:0],
                          rst_n, square_valid, squared, variance);
 
     reg [31:0] root_word, row_word;
@@ -387,10 +482,10 @@ module NpuNorm (
     always @(posedge clk) begin
         if (a_load) a[index[10:0]] <= data;
         if (b_load) b[index[10:0]] <= data;
-        if (param && addr[14:7] == 172) gamma_code[addr[6:0]] <= wd;
-        if (param && addr[14:7] == 173) beta[addr[6:0]] <= wd;
-        if (param && addr[14:6] == 348) roots[addr[5:0]] <= wd;
-        if (param && addr[14:6] == 349) mean_rows[addr[5:0]] <= wd;
+        if (param && addr[14:7] == 132) gamma_code[addr[6:0]] <= wd;
+        if (param && addr[14:7] == 133) beta[addr[6:0]] <= wd;
+        if (param && addr[14:6] == 268) roots[addr[5:0]] <= wd;
+        if (param && addr[14:6] == 269) mean_rows[addr[5:0]] <= wd;
         if (write_row) begin
             sq_mem[write_index] <= added;
             affine_mem[write_index] <= added;

@@ -96,13 +96,15 @@ module NpuScores (
             if (read && &column) flushing <= 1;
             if (valid && last) flushing <= 0;
             if (emitting && &column) emitting <= 0;
-            if (incoming[4]) begin
-                if (first_word || word_peak > peak) begin
-                    peak <= word_peak;
-                    ties <= {4'd0,word_count};
-                end else if (word_peak == peak) ties <= ties + {4'd0,word_count};
-                if (last_word) emitting <= 1;
-            end
+            if (incoming[4] && last_word) emitting <= 1;
+        end
+        // Incoming validity is flushed on reset and table load. The
+        // first valid word initializes the row reduction independently.
+        if (incoming[4]) begin
+            if (first_word || word_peak > peak) begin
+                peak <= word_peak;
+                ties <= {4'd0,word_count};
+            end else if (word_peak == peak) ties <= ties + {4'd0,word_count};
         end
     end
 endmodule

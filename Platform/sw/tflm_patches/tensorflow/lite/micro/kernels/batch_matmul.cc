@@ -655,6 +655,21 @@ void bert::PlanBatch(const TfLiteNode& node, const TfLiteEvalTensor& lhs,
                     unsigned(127 - q.rhs_zero_point) < 256;
 }
 
+// Consume the on-chip V sums before releasing the producer. The
+// uniform row has 125 coefficients of +2 and three padding zeros.
+// All transfer failures return to the producer for a full V retry.
+bool bert::ReduceValues(const TfLiteNode& node, const int8_t* values, int8_t* out) {
+  const auto& data = *static_cast<const OpData*>(node.user_data);
+  const auto* shared = UniformRow();
+  if (data.batch != Batch::Shared || !data.value_sums || shared[0] != -126 ||
+      data.left->data.int8 != shared || data.right->data.int8 != values ||
+      !BertAligned(shared, values, out, nullptr)) return false;
+  cfu_op0_hw(10, data.offsets, data.multiplier);
+  cfu_op0_hw(11, data.limits, 0);
+  BertOperands(shared, values, out, nullptr, true);
+  return cfu_op0_hw(12, (1 << 16) | 128, (1 << 15) | 512) == 0;
+}
+
 // Find the maximal interval about dot=0 mapping to a single MUL byte.
 // First walk the contiguous constant part of its prepared table. Then
 // invert the monotone BMM requantizer using the kernel's own rounding.

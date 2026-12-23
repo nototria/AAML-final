@@ -11,6 +11,7 @@ void BeginGemm(const TfLiteNode* node);
 void EndGemm();
 #ifdef __riscv
 enum class Batch : uint8_t { Generic, Scores, Values, Shared };
+bool ReduceValues(const TfLiteNode& node, const int8_t* values, int8_t* out);
 void PlanBatch(const TfLiteNode& node, const TfLiteEvalTensor& lhs,
                const TfLiteEvalTensor& rhs, TfLiteEvalTensor& output, Batch kind);
 #endif

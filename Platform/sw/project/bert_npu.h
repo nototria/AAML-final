@@ -9,9 +9,9 @@
 #include "cfu.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
-// A fence writes back and invalidates the D-cache before NPU ownership.
-// Split GEMV lets the CPU read immutable weights and biases during DMA.
-// Command 19 waits for the last write response before CPU output access.
+// CUSTOM-0 commands are blocking. The CPU's fence rw,rw cleans dirty data
+// to DDR and invalidates the D-cache before the NPU takes ownership. No CPU
+// accesses to tensors are issued until the last AXI write response arrives.
 inline void BertOperands(const void* a, const void* b, void* out,
                          const void* params, bool chained = false) {
   cfu_op0_hw(8, a, b);

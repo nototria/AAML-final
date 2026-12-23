@@ -13,14 +13,23 @@ const int32_t* MeanLimits(const TfLiteNode& node);
 const uint8_t* SquaredDifferenceTable(const TfLiteNode& node);
 const int8_t* InverseRootTable(const TfLiteNode& node);
 
-// Word layout consumed by the LayerNorm DMA. All byte indices use the raw
-// INT8 bit pattern. Thresholds compare against signed sums of 512 elements.
-// DMA starts at first_square * 256 bytes. mean_row and inverse index the
-// packed square and gain tables respectively.
+// During DMA the first two 256-byte slots contain six records. For
+// monotonically increasing signed input codes, selector[i] chooses
+// one of the two exact differences from entry i-1 to entry i.
+struct NormSeries {
+  uint32_t selector[8];
+  uint32_t reserved[2];
+  int64_t first;
+  int64_t delta[2];
+};
+static_assert(sizeof(NormSeries) == 64, "LayerNorm table record");
+
+// From first_square to the end, DMA streams the record header, live
+// square rows, live gain rows, and fixed parameters. The FPGA writes
+// the last 8 KiB of square to both the square and gain memories.
+// Unused gain slots can therefore hold more square rows.
 struct alignas(32) NormDescriptor {
   uint8_t square[256 * 256];
-  uint8_t gain[128][64];
-  int64_t terms[6][256];
   int32_t limits[2][256];
   uint8_t channel[512];
   uint8_t beta[512];
@@ -31,7 +40,7 @@ struct alignas(32) NormDescriptor {
   uint32_t first_square;
   uint32_t reserved[2];
 };
-static_assert(sizeof(NormDescriptor) == 22408 * 4, "LayerNorm descriptor size");
+static_assert(sizeof(NormDescriptor) == 17288 * 4, "LayerNorm descriptor size");
 
 }  // namespace bert
 }  // namespace tflite

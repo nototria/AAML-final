@@ -4,8 +4,6 @@
 // 12 runs matrix multiplication, 13 runs residual addition and LayerNorm,
 // 14 loads a gather index, 15 applies quantized softmax, and
 // 16 returns a mask of attention heads with provably tied scores.
-// For a split GEMV, 17 sets a column bias, 18 transfers eight weights
-// from CPU registers, and 19 waits for all results and write responses.
 
 module NPU (
     input clk,
@@ -91,8 +89,8 @@ module NPU (
 
     localparam IDLE=0, START_X=1, READ_X=2, TILE=3, READ_BIAS=4,
                START_MAC=5, MAC=6, DRAIN=7, STORE=8, FINISH=9,
-               NORM_START=10, NORM_PARAMS=11, A_READ=13,
-               B_READ=15, NORM=16, SUM_V=17, MAP_START=20, MAP_READ=21,
+               NORM_START=10, NORM_PARAMS=11, A_START=12, A_READ=13,
+               B_START=14, B_READ=15, NORM=16, SUM_V=17, MAP_START=20, MAP_READ=21,
                SCORES_START=22, SCORES=23, WAIT_TILE=24, NEXT_TILE=25,
                NORM_DRAIN=26, SCORE_DRAIN=27, NEXT_HEAD=28, BOUND=19, FFN_COPY=29, FFN_MAC=30, SIZE_X=31;
     (* max_fanout=48 *) reg [4:0] state;
@@ -114,58 +112,32 @@ module NPU (
     wire [16:0] norm_offset = {3'd0,first_square,6'd0};
     reg signed [7:0] score_min, score_max;
     reg compressed;
-    reg split_vector, joining;
-    wire split_launch = state == IDLE && NPU_start && funct7_i[6:0] == 12 && rs1_i[25];
-    wire split_command = split_vector && state != IDLE && NPU_start;
-    wire join_now = split_command && funct7_i[6:0] == 19;
-    always @(posedge clk) begin
-        if (!rst_n || state == IDLE) begin
-            split_vector <= rst_n && split_launch;
-            joining <= 0;
-        end else if (join_now) joining <= 1;
-    end
     reg scan_qk;
     reg [13:0] stream_words;
     // The CPU checks ID bounds and supplies one index per input token.
     // Each read fills a 512-byte row inside the current LayerNorm tile.
     reg [14:0] token [0:127];
     reg [6:0] token_row;
-    // Queue descriptor, embeddings and residuals as one ordered read
-    // stream. This cursor runs ahead of the computation, even across
-    // eight-row banks. The response cursor below waits for a free bank.
-    reg norm_chain, issue_a, norm_permit;
-    wire chain_next;
+    // Keep input bursts queued across the A/B boundary and between
+    // embedding rows. The address cursor can run ahead of token_row
+    // because the fixed AXI ID preserves the response order.
     reg [6:0] lookup_row;
-    reg [7:0] pending_rows;
-    reg [31:0] next_a, next_b;
+    reg norm_chain;
+    wire chain_next;
+    wire next_token = gather && |lookup_row[2:0] && lookup_row != 125;
+    // Each token consumes 128 beats. Resolve the boundary before
+    // the final response instead of decoding the cursor on that edge.
+    reg more_tokens;
+    always @(posedge clk)
+        more_tokens <= gather && !(&token_row[2:0]) && token_row != 124;
     reg [14:0] token_id;
-    reg [31:0] embedding, norm_address;
-    reg [16:0] norm_length;
-    wire gather_next = gather && !(&lookup_row[2:0]) && lookup_row != 124;
-    wire [3:0] issue_rows = pending_rows >= 8 ? 4'd8 : pending_rows[3:0];
+    reg [31:0] embedding;
     always @(posedge clk) begin
-        if (state == NORM_START) begin
-            lookup_row <= 0;
-            pending_rows <= rows;
-            next_a <= src_a;
-            next_b <= src_b;
-            issue_a <= 1;
-        end else if (chain_next) begin
-            if (issue_a) begin
-                lookup_row <= lookup_row + 1'b1;
-                issue_a <= gather_next;
-            end else begin
-                pending_rows <= pending_rows - 8;
-                next_a <= next_a + 4096;
-                next_b <= next_b + 4096;
-                issue_a <= !broadcast_a;
-            end
-        end
+        if (state == NORM_START) lookup_row <= 0;
+        else if ((gather && state == A_START) || (chain_next && next_token))
+            lookup_row <= lookup_row + 1'b1;
         token_id <= token[lookup_row];
         embedding <= src_a + {8'd0,token_id,9'd0};
-        norm_address <= issue_a ? next_a : next_b;
-        norm_length <= issue_a && (broadcast_a || gather) ?
-                       17'd128 : {6'd0,issue_rows,7'd0};
     end
 
     reg matrix, normalize;
@@ -176,21 +148,14 @@ module NPU (
     wire packed_fc = layout == 1 || head_pair;
 
     wire [4:0] chunk = rows >= 8 ? 5'd8 : rows[4:0];
-    // Consume each row exactly once. Broadcast A is fetched only once.
-    // The only time the next bank can be short is the final transition.
-    reg more_tokens;
-    reg [16:0] first_words, second_words, next_words;
-    wire [3:0] next_rows = rows >= 16 ? 4'd8 : rows[3:0] - 4'd8;
-    always @(posedge clk) begin
-        more_tokens <= gather && !(&token_row[2:0]) && token_row != 124;
-        first_words <= (broadcast_a || gather) ? 17'd128 : {5'd0,chunk,7'd0};
-        second_words <= {5'd0,chunk,7'd0};
-        next_words <= gather ? 17'd128 : {6'd0,next_rows,7'd0};
-    end
+    wire [13:0] norm_bytes = {chunk,9'd0};
 
     // Layout 5 packs a 512 -> 2048 FFN expansion into activation
     // RAM. Layout 6 consumes the packed columns in the next command.
     reg expanding, projecting, dual_width, triple_width;
+    // With a shared uniform attention row, the next operation needs
+    // only the exact per-column sums. Bit 25 suppresses V writeback.
+    reg keep_local;
     // Shorten the final projection write by draining the last 128
     // columns as four tiles while subsequent panels are still computing.
     wire tail = projecting && cols_left <= 128;
@@ -270,7 +235,8 @@ module NPU (
         end
     end
 
-    // A response counts only when the current computation accepts it.
+    // Only MAC and SCORES can stall an ordinary read. The other
+    // consumers can use the registered valid flags directly.
     wire read_beat = accept && rvalid;
     wire load_beat = !rd_empty && rvalid;
     wire read_end = load_beat && rd_last;
@@ -279,7 +245,7 @@ module NPU (
     reg [21:0] rd_high;
     always @(posedge clk) rd_high <= M_AXI_ARADDR[31:10] + 1'b1;
     wire [8:0] rd_low = {1'b0,M_AXI_ARADDR[9:2]} + rd_len;
-    assign chain_next = rd_plan && unissued == 0 && norm_chain && norm_permit;
+    assign chain_next = rd_plan && unissued == 0 && norm_chain;
     wire read_req = M_AXI_ARVALID && M_AXI_ARREADY;
     wire read_rsp = read_beat && rlast;
     wire panel_grant = panel_stream && panel_req && !M_AXI_ARVALID && inflight < 8;
@@ -305,7 +271,7 @@ module NPU (
             M_AXI_ARADDR <= rd_base;
             rd_plan <= 1;
             unissued <= rd_words;
-            norm_chain <= state == NORM_PARAMS;
+            norm_chain <= state == A_READ;
             rd_left <= rd_words;
             rd_empty <= rd_words == 0;
             rd_last <= rd_words == 1;
@@ -318,27 +284,24 @@ module NPU (
                 unissued <= unissued - {8'd0,rd_len};
                 rd_plan <= 1;
             end else if (chain_next) begin
-                M_AXI_ARADDR <= (gather && issue_a) ? embedding : norm_address;
-                unissued <= norm_length;
-                norm_chain <= issue_a || pending_rows > 8;
+                M_AXI_ARADDR <= next_token ? embedding : src_b;
+                unissued <= next_token ? 17'd128 : {5'd0,norm_bytes[13:2]};
+                norm_chain <= next_token;
             end else if (rd_plan && inflight < 4) begin
                 // Register the selected length before it can feed the
                 // address adder, remaining-word counter or interconnect.
                 rd_len <= burst(M_AXI_ARADDR,unissued);
                 M_AXI_ARVALID <= unissued != 0;
-                rd_plan <= norm_chain && unissued == 0;
+                rd_plan <= 0;
             end
             if (read_req != read_rsp)
                 inflight <= read_req ? inflight + 1'b1 : inflight - 1'b1;
             if (read_beat) begin
-                if (rd_last && (state == NORM_PARAMS || state == A_READ ||
-                                (state == B_READ && rows > 8))) begin
+                if (state == A_READ && rd_last) begin
                     // All chained reads contain at least one 512-byte row.
                     rd_last <= 0;
                     rd_index <= 0;
-                    rd_left <= state == NORM_PARAMS ? first_words :
-                               state == B_READ ? next_words :
-                               more_tokens ? 17'd128 : second_words;
+                    rd_left <= more_tokens ? 17'd128 : {5'd0,norm_bytes[13:2]};
                 end else begin
                     rd_index <= rd_index + 1'b1;
                     rd_left <= rd_left - 1'b1;
@@ -356,13 +319,13 @@ module NPU (
     wire score_ready, score_valid;
     wire zip_ready, zip_valid, zip_error;
     wire [31:0] zip_weight;
-    // The first MAC clock starts the read request. Register the
-    // decoder enable here, before any response can reach its FIFO.
+    // START_MAC schedules the read before its first AXI request. Use
+    // that setup cycle to distribute a registered decoder enable.
     reg decoding;
     always @(posedge clk)
         decoding <= rst_n && compressed && state == MAC;
     NpuInflate inflate_i (
-        .clk(clk), .active(decoding), .split(split_vector), .read(decoding && load_beat && zip_ready),
+        .clk(clk), .active(decoding), .read(decoding && load_beat && zip_ready),
         .data(rdata), .ended(rd_empty), .ready(zip_ready),
         .valid(zip_valid), .weights(zip_weight), .error(zip_error)
     );
@@ -378,10 +341,7 @@ module NPU (
         next_gap <= depth < 512 && !single_row && !scan_qk ?
                     {depth[8:2] == 0,depth[8:2]} : 8'd128;
     wire mac_ready = compressed ? zip_ready : gap[7];
-    // The first beats of a prefetched bank may arrive while the
-    // preceding bank is in use. Hold them in the read skid buffer.
-    assign accept = panel_stream || (!rd_empty && state != NORM &&
-                                     (state != MAC || mac_ready) &&
+    assign accept = panel_stream || (!rd_empty && (state != MAC || mac_ready) &&
                                      (state != SCORES || score_ready));
     wire step = state == MAC && (compressed ? zip_valid : load_beat && gap[7]);
     wire first_k = k_word == 0;
@@ -419,7 +379,7 @@ module NPU (
         if (state == START_MAC) begin
             k_word <= 0;
             col <= 0;
-            mac_marker <= split_vector ? 8'd5 : first_marker;
+            mac_marker <= first_marker;
             gap <= 8'd128;
         end else if (state == SUM_V) begin
             col <= col + 1'b1;
@@ -440,8 +400,7 @@ module NPU (
     // A compressed tile reserves its first 129 words for biases and
     // the payload length. Never allow a damaged length to leave the tile.
     wire payload_header = compressed && state == READ_BIAS && read_end;
-    // 28 bits per group plus an initial 32-bit tag word.
-    wire bad_length = rdata < (split_vector ? 13889 : 14337) || rdata > 16255;
+    wire bad_length = rdata < 14337 || rdata > 16255;
     always @(posedge clk) begin
         if (state == START_X) begin
             bank <= 0;
@@ -459,7 +418,11 @@ module NPU (
         // Match the array's weight input stage with a synchronous
         // bias read. Each panel selects the bias for its full column.
         bias_q <= biases[panel ? {bias_tile,panel_col} : {2'b0,col}];
-        have_bias <= params != 0;
+        // START_X follows an address setup cycle. At a tile boundary
+        // account for the simultaneous 512-byte pointer increment,
+        // including the only nonzero pointer that would wrap to zero.
+        have_bias <= params != 0 &&
+                     !(state == NEXT_TILE && params == 32'hffff_fe00);
     end
     wire acc_valid, q_valid;
     wire [31:0] acc;
@@ -514,7 +477,7 @@ module NPU (
         load_mask_q <= insert ? insert_mask : 4'hf;
         load_data_q <= insert ? {4{quantized}} : restore ? ram_out :
                        norm_push ? norm_word : rdata;
-        mac_q <= rst_n && ((step && !split_vector) || panel_step);
+        mac_q <= rst_n && (step || panel_step);
         mac_first <= panel ? panel_first : first_k;
         mac_last <= panel ? panel_last : last_k;
         mac_word <= panel ? panel_word : k_word;
@@ -534,7 +497,7 @@ module NPU (
     );
     // Layout 1 drains all 128 rows. On the first padding row the running
     // sum still contains exactly the preceding 125 signed V values. Keep
-    // writing the original V tensor to DDR for ordinary heads and retries.
+    // writing the original V tensor for heads using the full matrix.
     (* ram_style="distributed" *) reg signed [15:0] v_sums [0:511];
     reg signed [15:0] v_total;
     reg save_v;
@@ -568,36 +531,11 @@ module NPU (
         v_valid <= rst_n && state == SUM_V;
     end
     wire [31:0] v_acc = {{15{v_centered[15]}},v_centered,1'b0};
-    // bias_q names the column from the preceding cycle. Delay the
-    // decoder output one clock to keep the first group and bias aligned.
-    reg vector_step, vector_first, vector_last;
-    reg [31:0] vector_weights;
-    always @(posedge clk) begin
-        vector_step <= rst_n && split_vector && step;
-        vector_first <= first_k;
-        vector_last <= last_k;
-        vector_weights <= zip_weight;
-    end
-    wire split_valid, split_ack;
-    wire [31:0] split_acc;
-    NpuSplit split_i (
-        .clk(clk), .rst_n(rst_n), .launch(split_launch),
-        .start_tile(split_vector && state == START_MAC),
-        .load(split_vector && state == READ_X && load_beat),
-        .load_index(word_index[6:0]), .load_data(rdata),
-        .x_offset({x_off > 8'h80,x_off}), .valid(vector_step),
-        .first(vector_first), .last(vector_last), .weights(vector_weights),
-        .bias(have_bias ? bias_q : 32'd0),
-        .set_bias(split_command && funct7_i[6:0] == 17),
-        .send(split_command && funct7_i[6:0] == 18),
-        .a(rs1_i), .b(rs2_i), .ack(split_ack),
-        .result_valid(split_valid), .result(split_acc)
-    );
     reg quant_valid;
     reg [31:0] quant_acc;
     always @(posedge clk) begin
-        quant_valid <= rst_n && (acc_valid || v_valid || split_valid);
-        quant_acc <= split_valid ? split_acc : v_valid ? v_acc : acc;
+        quant_valid <= rst_n && (acc_valid || v_valid);
+        quant_acc <= v_valid ? v_acc : acc;
     end
     NpuRequant quantizer (
         .clk(clk), .rst_n(rst_n), .valid(quant_valid),
@@ -693,7 +631,7 @@ module NPU (
         if (!rst_n || state == IDLE || state == WAIT_TILE) scan_qk <= 0;
         else if (state == START_X)
             scan_qk <= test_qk && depth == 64 && rows == 125 && cols_left == 128 &&
-                       !compressed && !sum_v && params == 0 && !multiplier[31];
+                       !compressed && !sum_v && !have_bias && !multiplier[31];
     end
     // A rejected norm bound can still have uniform attention scores.
     // Track the exact constant MUL interval supplied by software while
@@ -746,18 +684,15 @@ module NPU (
     // the previous result drains. A stalled B response holds the bank.
     (* max_fanout=32 *) reg write_go;
     reg wr_busy, put_bank;
-    // Always let the current bank finish. Prefetch the next bank only
-    // after prior writes drain, so a stalled read can never block the
-    // write response that would release its destination buffer.
-    always @(posedge clk)
-        norm_permit <= pending_rows == rows ||
-                       ((state == A_READ || state == B_READ) && !wr_busy && !write_go);
     wire [12:0] put_index = {put_bank,put_addr};
     reg [7:0] wr_rows;
     reg [12:0] row_words, wr_left;
     reg [31:0] row_addr;
     reg [12:0] rd_addr;
     reg [8:0] beats;
+    // Track the last and empty conditions in parallel with the length.
+    // Row advancement no longer waits for a nine-bit zero comparison.
+    reg wr_empty, wr_last;
     reg [8:0] wr_len;
     reg wr_plan;
     reg row_end;
@@ -766,7 +701,7 @@ module NPU (
         row_end <= wr_left == {4'b0,wr_len};
     end
     assign M_AXI_AWLEN = wr_len[7:0] - 1'b1;
-    wire fetch_word = beats != 0 && (!M_AXI_WVALID || M_AXI_WREADY);
+    wire fetch_word = !wr_empty && (!M_AXI_WVALID || M_AXI_WREADY);
     // The interconnect preserves response order for the fixed AXI ID.
     // Count a burst when its address and first beat become eligible.
     // Keep the tile bank busy until the final response, even on errors.
@@ -814,7 +749,7 @@ module NPU (
     end
     // A stalled last beat is already safe in WDATA. The next burst can
     // issue once AW has handshaken, without waiting for the B channel.
-    wire buffered = beats == 0 || (fetch_word && beats == 1);
+    wire buffered = wr_empty || (fetch_word && wr_last);
     wire advance_write = wr_busy && !wr_plan && !issue && !last_issued && !M_AXI_AWVALID &&
                          buffered && outstanding < 4;
     // Next addresses are available before the first data beat of the
@@ -839,6 +774,8 @@ module NPU (
             M_AXI_WLAST <= 0;
             issue <= 0;
             beats <= 0;
+            wr_empty <= 1;
+            wr_last <= 0;
         end else if (write_go) begin
             row_addr <= dst;
             M_AXI_AWADDR <= dst;
@@ -850,10 +787,14 @@ module NPU (
             if (issue) begin
                 M_AXI_AWVALID <= 1;
                 beats <= wr_len;
+                wr_empty <= 0;
+                wr_last <= wr_len == 1;
             end else if (M_AXI_AWREADY) M_AXI_AWVALID <= 0;
             if (fetch_word) begin
                 M_AXI_WVALID <= 1;
-                M_AXI_WLAST <= beats == 1;
+                M_AXI_WLAST <= wr_last;
+                wr_empty <= wr_last;
+                wr_last <= beats == 2;
                 beats <= beats - 1'b1;
                 rd_addr <= rd_addr + 1'b1;
             end else if (M_AXI_WREADY) begin
@@ -914,7 +855,7 @@ module NPU (
     always @(posedge clk) begin
         rd_go <= 0;
         write_go <= 0;
-        NPU_done <= rst_n && split_ack;
+        NPU_done <= 0;
         norm_go <= 0;
         if (write_go && normalize) dst <= next_dst;
         if (!rst_n) begin
@@ -927,6 +868,8 @@ module NPU (
                 matrix <= funct7_i[3:0] == 12;
                 normalize <= funct7_i[3:0] == 13;
                 expanding <= funct7_i[3:0] == 12 && layout == 5;
+                keep_local <= funct7_i[3:0] == 12 &&
+                              (layout == 5 || (layout == 1 && rs1_i[25]));
                 projecting <= funct7_i[3:0] == 12 && layout == 6;
                 case (funct7_i[6:0])
                     8: begin src_a <= rs1_i; src_b <= rs2_i; end
@@ -957,16 +900,14 @@ module NPU (
                         score_min <= rs2_i[23:16];
                         score_max <= rs2_i[31:24];
                         stride <= layout == 4 ? 12'd512 : rs2_i[11:0];
-                        // Split mode acknowledges launch immediately. All
-                        // other commands retain blocking completion.
-                        NPU_done <= rs1_i[25];
+                        NPU_done <= 0;
                         state <= layout == 6 ? FFN_COPY : SIZE_X;
                     end
                     13: begin
                         broadcast_a <= rs1_i[0];
                         gather <= rs1_i[1];
                         first_square <= rs2_i[7:0];
-                        norm_words <= 17'd22408 - {3'd0,rs2_i[7:0],6'd0};
+                        norm_words <= 17'd17288 - {3'd0,rs2_i[7:0],6'd0};
                         token_row <= 0;
                         // The final two residuals feed only the CLS token.
                         // With a single row the first bank is also the last.
@@ -1008,7 +949,7 @@ module NPU (
             end
             READ_X: if (read_end) state <= TILE;
             TILE: begin
-                if (compressed || params != 0) begin
+                if (compressed || have_bias) begin
                     rd_go <= 1;
                     rd_base <= compressed ? src_b : params;
                     rd_words <= projecting ? 17'd512 : compressed ? 17'd129 : {9'b0,tile_cols};
@@ -1035,7 +976,7 @@ module NPU (
             // read response before starting another read or returning.
             WAIT_TILE: if (!rd_empty) state <= WAIT_TILE;
             else if (scan_qk && !tied_qk) state <= START_MAC;
-            else if (expanding) begin
+            else if (keep_local) begin
                 state <= cols_left > 128 ? NEXT_TILE : FINISH;
             end else if (!wr_busy) begin
                 if (tied_qk) begin
@@ -1057,7 +998,7 @@ module NPU (
                 // Only a full 128-column dense tile has a successor.
                 // The FFN panel engine keeps a fixed base address.
                 if (!projecting) src_b <= src_b + {13'b0,depth[11:2],9'b0};
-                if (params != 0) params <= params + 512;
+                if (have_bias) params <= params + 512;
                 state <= (projecting || sum_v) ? START_MAC : TILE;
             end
             NORM_START: begin
@@ -1068,10 +1009,22 @@ module NPU (
                 rd_words <= norm_words;
                 state <= NORM_PARAMS;
             end
-            NORM_PARAMS: if (read_end) state <= A_READ;
+            NORM_PARAMS: if (read_end) state <= A_START;
+            A_START: begin
+                rd_go <= 1;
+                rd_base <= gather ? embedding : src_a;
+                rd_words <= (broadcast_a || gather) ? 17'd128 : {5'b0,norm_bytes[13:2]};
+                state <= A_READ;
+            end
             A_READ: if (read_end) begin
                 if (gather) token_row <= token_row + 1'b1;
                 if (!more_tokens) state <= B_READ;
+            end
+            B_START: begin
+                rd_go <= 1;
+                rd_base <= src_b;
+                rd_words <= {5'b0,norm_bytes[13:2]};
+                state <= B_READ;
             end
             B_READ: if (read_end) state <= NORM;
             NORM: if (!norm_active || (norm_ready && !wr_busy)) begin
@@ -1090,7 +1043,9 @@ module NPU (
                 fill_bank <= !fill_bank;
                 if (rows > 8) begin
                     rows <= rows - 8;
-                    state <= broadcast_a ? B_READ : A_READ;
+                    if (!gather) src_a <= src_a + 4096;
+                    src_b <= src_b + 4096;
+                    state <= broadcast_a ? B_START : A_START;
                 end else state <= NORM_DRAIN;
             end
             NORM_DRAIN: if (norm_ready && !wr_busy && !norm_go) begin
@@ -1126,7 +1081,7 @@ module NPU (
                 state <= SCORES_START;
             end
             STORE: if (wr_done) state <= FINISH;
-            FINISH: if (!split_vector || joining || join_now) begin
+            FINISH: begin
                 NPU_out <= {31'b0,bus_error};
                 NPU_done <= 1;
                 state <= IDLE;

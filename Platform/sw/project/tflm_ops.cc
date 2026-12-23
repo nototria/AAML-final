@@ -36,24 +36,27 @@ struct HeadPlan {
   bool uniform;
   uint8_t skip;
 };
-struct TensorPlan {
+// Keep the fields used by every GEMM together in one cache line. The
+// remaining fields describe graph structure and score transformations.
+struct alignas(32) TensorPlan {
   NormRun* norm;
   FfnRun* ffn;
   TensorPlan* next;
-  int last_reader;
-  int consumers;
+  const WeightStream* stream;
+  const TfLiteNode* shared_product;
+  HeadPlan* heads;
+  uint16_t first_copy;
+  uint16_t second_copy;
+  uint8_t layout;
   bool skip;
   bool fill;
   bool packed;
   int8_t value;
+  int last_reader;
+  int consumers;
   const int8_t* mask_scores;
   const int8_t* fixed_scores;
   const NodeAndRegistration* fused;
-  int layout;
-  int first_copy;
-  int second_copy;
-  HeadPlan* heads;
-  const WeightStream* stream;
 };
 TensorPlan plan[kMaxTensors];
 TensorPlan* active_gemm;
@@ -248,21 +251,37 @@ struct Block {
 };
 
 #ifdef __riscv
-// The ADD/SUB final high multiply is linear up to its first rounding.
-// Retain the full signed product in each term, then round their sum once.
+// Build the exact signed 64-bit ADD/SUB terms. Encode adjacent
+// differences only when every entry can be reconstructed losslessly.
 template <class Params>
-bool PrepareTerms(const Params& p, int64_t table[][256], bool subtract) {
+bool PrepareTerms(const Params& p, bert::NormSeries* series, bool subtract) {
   if (p.output_shift != -18 || p.output_activation_min != -128 ||
       p.output_activation_max != 127 || p.left_shift != 20) return false;
-  for (int x = 0; x < 256; ++x) {
-    int a = MultiplyByQuantizedMultiplierSmallerThanOneExp(
-        (int8_t(x) + p.input1_offset) * (1 << p.left_shift),
-        p.input1_multiplier, p.input1_shift);
-    int b = MultiplyByQuantizedMultiplierSmallerThanOneExp(
-        (int8_t(x) + p.input2_offset) * (1 << p.left_shift),
-        p.input2_multiplier, p.input2_shift);
-    table[0][x] = int64_t(a) * p.output_multiplier;
-    table[1][x] = int64_t(subtract ? -b : b) * p.output_multiplier;
+  for (int k = 0; k < 2; ++k) {
+    auto& s = series[k];
+    const int offset = k ? p.input2_offset : p.input1_offset;
+    const int multiplier = k ? p.input2_multiplier : p.input1_multiplier;
+    const int shift = k ? p.input2_shift : p.input1_shift;
+    int64_t prev = 0;
+    bool second = false;
+    for (int i = 0; i < 256; ++i) {
+      const int x = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+          (i - 128 + offset) * (1 << p.left_shift), multiplier, shift);
+      const int64_t value = int64_t(k && subtract ? -x : x) * p.output_multiplier;
+      if (i == 0) {
+        s.first = value;
+      } else {
+        const int64_t diff = value - prev;
+        if (i == 1) s.delta[0] = diff;
+        if (diff != s.delta[0]) {
+          if (second && diff != s.delta[1]) return false;
+          second = true;
+          s.delta[1] = diff;
+          s.selector[i / 32] |= uint32_t(1) << (i % 32);
+        }
+      }
+      prev = value;
+    }
   }
   return true;
 }
@@ -318,9 +337,10 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d, int rows) {
   const auto& residual = Data<OpDataAdd>(b.ops[0]).params;
   const auto& sub = Data<OpDataSub>(b.ops[9]).params;
   const auto& output = Data<OpDataAdd>(b.ops[10]).params;
-  if (!PrepareTerms(residual, d.terms, false) ||
-      !PrepareTerms(sub, d.terms + 2, true) ||
-      !PrepareTerms(output, d.terms + 4, false)) return false;
+  bert::NormSeries terms[6] = {};
+  if (!PrepareTerms(residual, terms, false) ||
+      !PrepareTerms(sub, terms + 2, true) ||
+      !PrepareTerms(output, terms + 4, false)) return false;
   d.zero[0] = residual.output_offset;
   d.zero[1] = sub.output_offset;
   d.zero[2] = output.output_offset;
@@ -331,19 +351,6 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d, int rows) {
   const auto& gain = Data<OpDataMul>(b.ops[6]);
   if (!square || !epsilon.scalar || !epsilon.table || !inverse ||
       gain.scalar) return false;
-  // Nearby quantized means frequently have identical squared differences
-  // for every input byte. Store one row per run, filling from the end so
-  // the live square rows and all following parameters form one DMA span.
-  int first = 256;
-  for (int m = -128; m <= 127; ++m) {
-    const auto* row = square + uint8_t(m) * 256;
-    if (first == 256 || memcmp(row, d.square + first * 256, 256) != 0) {
-      --first;
-      memcpy(d.square + first * 256, row, 256);
-    }
-    d.mean_row[uint8_t(m)] = first;
-  }
-  d.first_square = first;
   memcpy(d.beta, beta.data.uint8, sizeof(d.beta));
 
   // Give each distinct gamma byte a code so the exact gain LUT fits in BRAM.
@@ -376,19 +383,39 @@ bool PrepareNorm(const Block& b, bert::NormDescriptor& d, int rows) {
                                 (int8_t(gamma_value[j]) - p.input2_zero_point);
         const int32_t value = p.output_zero_point + MultiplyByQuantizedMultiplier(
             product, p.output_multiplier, p.output_shift);
-        d.gain[roots][j] = std::min(p.output_activation_max,
-                                    std::max(p.output_activation_min, value));
+        d.square[sizeof(d.square) - 64 * (roots + 1) + j] =
+            std::min(p.output_activation_max, std::max(p.output_activation_min, value));
       }
-      code[root] = roots++;
+      code[root] = 127 - roots++;
     }
     d.inverse[i] = code[root];
   }
+
+  // Pack consecutive identical square rows just before the gain rows.
+  // All byte codes are checked, regardless of this invocation's input.
+  const int end = 256 - (roots + 3) / 4;
+  int first = end;
+  for (int m = -128; m <= 127; ++m) {
+    const auto* row = square + uint8_t(m) * 256;
+    if (first == end || memcmp(row, d.square + first * 256, 256) != 0) {
+      if (first == 2) return false;
+      --first;
+      memcpy(d.square + first * 256, row, 256);
+    }
+    d.mean_row[uint8_t(m)] = first;
+  }
+  // Even at one word per clock, leave at least 1640 DMA clocks after
+  // the sixth record for the six 262-clock expansions and their drain.
+  d.first_square = std::min(first - 2, 243);
+  memcpy(d.square + d.first_square * 256, terms, sizeof(terms));
   return true;
 }
 
 struct NormRun {
   bert::NormDescriptor descriptor;
   const NodeAndRegistration* ops;
+  const TfLiteEvalTensor* lhs;
+  const TfLiteEvalTensor* rhs;
   int8_t* output;
   bool broadcast;
   bool single;
@@ -425,6 +452,8 @@ void PlanNorms(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
     busy_until[bank] = plan[b.Out(10)].last_reader;
     run.output = outputs[bank];
     run.ops = b.ops;
+    run.lhs = &tensors[b.In(0)];
+    run.rhs = &tensors[b.In(0, 1)];
     run.broadcast = HasShape(tensors[b.In(0)], {1, 512});
     b.Tensor(10).data.int8 = run.output;
     plan[b.Out(0)].norm = &run;
@@ -455,14 +484,53 @@ void PlanNorms(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
 // The residual also reads the first FC's input, keeping it live while the
 // second FC runs. A failed pair can therefore replay both ordinary kernels.
 struct FfnRun {
-  Block block;
   int rows;
   const int8_t* weights;
-  FullyConnectedParams expand, project;
+  const WeightStream* expand;
+  const uint16_t* order;
+  const TfLiteEvalTensor* hidden;
+  TfLiteEvalTensor* output;
+  const int32_t* bias;
+  TensorPlan* projection;
+  uint32_t offsets, limits;
+  int32_t multiplier;
 };
+
+// Group features with similar weights so a single burst can supply several
+// live stripes. This ranking is only a layout heuristic. Actual zero
+// detection still reads every activation, including all rows of each input.
+void OrderFfn(const int8_t* expand, const int8_t* project, uint16_t* order) {
+  static int32_t center[512], score[2048];
+  static uint16_t ids[2048];
+  std::fill_n(center, 512, 0);
+  for (int k = 0; k < 2048; ++k)
+    for (int j = 0; j < 512; ++j)
+      center[j] += expand[k * 512 + j];
+  // Correlate each row with its outgoing column and the common component
+  // of the expansion matrix. Four times the mean fits in ten signed bits.
+  for (int j = 0; j < 512; ++j) center[j] /= 512;
+  for (int k = 0; k < 2048; ++k) {
+    int sum = 0;
+    for (int j = 0; j < 512; ++j)
+      sum += expand[k * 512 + j] * (center[j] + project[j * 2048 + k]);
+    score[k] = sum;
+    ids[k] = k;
+  }
+  std::sort(ids, ids + 2048, [](int a, int b) {
+    return score[a] != score[b] ? score[a] < score[b] : a < b;
+  });
+  // Interleave the eight bands in groups of four. Alternate their
+  // direction to spread sparse and dense groups across the AXI windows.
+  for (int k = 0; k < 2048; k += 4) {
+    int band = (k / 4) % 8;
+    int group = (band & 1) ? 63 - k / 32 : k / 32;
+    for (int i = 0; i < 4; ++i) order[k + i] = ids[band * 256 + 4 * group + i];
+  }
+}
 
 void PlanFfn(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
   static FfnRun runs[8];
+  static uint16_t order[8][2048];
   struct alignas(16) Stripe { int8_t lane[16]; };
   alignas(1024) static Stripe weights[8][3][32 * 2048];
   int n = 0;
@@ -494,20 +562,23 @@ void PlanFfn(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
     };
     auto expand = params(0), project = params(1);
     if (expand.output_offset != -128 || project.input_offset != 128 ||
-        project.weights_offset != 0) continue;
+        project.weights_offset != 0 || project.output_shift > 0 ||
+        project.output_shift < -31) continue;
 
     // The 32 KiB panel holds 16, 32 or 64 outputs depending on how many
     // features survive expansion. Transpose each source byte once and
     // write all three layouts from the same 32-by-16 block.
     const auto* src = tensors[b.In(1, 1)].data.int8;
+    OrderFfn(tensors[b.In(0, 1)].data.int8, src, order[n]);
     for (int tile = 0; tile < 8; ++tile) {
       for (int k = 0; k < 2048; k += 32) {
         for (int q = 0; q < 4; ++q) {
           Stripe block[32];
           const int group = 4 * tile + q;
           for (int c = 0; c < 16; ++c) {
-            const auto* row = src + (group * 16 + c) * 2048 + k;
-            for (int j = 0; j < 32; ++j) block[j].lane[c] = row[j];
+            const auto* row = src + (group * 16 + c) * 2048;
+            for (int j = 0; j < 32; ++j)
+              block[j].lane[c] = row[order[n][k + j]];
           }
           for (int j = 0; j < 32; ++j) {
             weights[n][0][group * 2048 + k + j] = block[j];
@@ -517,7 +588,14 @@ void PlanFfn(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int count) {
         }
       }
     }
-    runs[n] = {b, rows, weights[n][0][0].lane, expand, project};
+    const uint32_t offsets = uint8_t(project.input_offset) |
+                             (uint8_t(project.output_offset) << 16);
+    const uint32_t limits = -project.output_shift |
+        (uint8_t(project.quantized_activation_min) << 8) |
+        (uint8_t(project.quantized_activation_max) << 16);
+    runs[n] = {rows, weights[n][0][0].lane, nullptr, order[n], &b.Tensor(0),
+               &b.Tensor(1), tensors[b.In(1, 2)].data.i32, &plan[b.Out(1)],
+               offsets, limits, project.output_multiplier};
     plan[b.Out(0)].ffn = &runs[n++];
   }
 }
@@ -535,27 +613,7 @@ struct WeightStream {
   uint32_t offsets;
   uint32_t limits;
   int32_t multiplier;
-  bool split;
 };
-
-// Feed the last four columns of each tile while the NPU reads the first
-// 124 through its own AXI master. These are ordinary loads of immutable
-// model data. No activation or destination is accessed before the join.
-void SendVectorTails(const WeightStream& s) {
-  using Word = uint32_t __attribute__((__may_alias__));
-  for (int tile = 0; tile < s.cols; tile += 128) {
-    const auto* w = reinterpret_cast<const Word*>(s.original + (tile + 124) * 512);
-    for (int c = tile + 124; c < tile + 128; ++c) {
-      cfu_op0_hw(17, s.bias ? s.bias[c] : 0, 0);
-      for (int j = 0; j < 128; j += 8, w += 8) {
-        cfu_op0_hw(18, w[0], w[1]);
-        cfu_op0_hw(18, w[2], w[3]);
-        cfu_op0_hw(18, w[4], w[5]);
-        cfu_op0_hw(18, w[6], w[7]);
-      }
-    }
-  }
-}
 
 // The compressed stream contains both weights and bias. Only activation
 // pointers and ownership of the on-chip LayerNorm buffer vary at Eval.
@@ -567,19 +625,23 @@ bool RunStream(const WeightStream& s, int layout) {
   const bool owned = bert::ContinueGemm(input, &resident);
   if (!BertAligned(input, s.packed, out, s.bias)) return false;
   const bool reuse = resident && s.rows == kTokens && layout;
-  const uint32_t shape = (1u << 24) | (s.rows << 16) | 512;
+  const auto* product = layout == 1 ? active_gemm->shared_product : nullptr;
+  const uint32_t shape = (uint32_t(product != nullptr) << 25) | (1u << 24) |
+                         (s.rows << 16) | 512;
   cfu_op0_hw(10, s.offsets, s.multiplier);
   cfu_op0_hw(11, s.limits, layout);
   BertOperands(input, s.packed, out, s.bias, owned);
-  const uint32_t config = s.cols | (int(reuse) << 14);
-  if (s.split) {
-    // Bit 25 selects an asynchronous single-row command. The join also
-    // waits for the last AXI write response and returns any DMA error.
-    cfu_op0_hw(12, shape | (1u << 25), config);
-    SendVectorTails(s);
-    if (cfu_op0_hw(19, 0, 0)) return false;
-  } else if (cfu_op0_hw(12, shape, config)) {
-    return false;
+  if (cfu_op0_hw(12, shape, s.cols | (int(reuse) << 14))) return false;
+  if (product) {
+    if (!bert::ReduceValues(*product, out, PackedBuffer(4))) return false;
+    // Commit both operations only after the reduction reaches DDR.
+    // The original FC input is still intact on either failure path.
+    bert::PackedGemmDone();
+    active_gemm = &plan[Output(*product)];
+    active_gemm->skip = true;
+    bert::PackedGemmDone();
+    bert::FinishGemmDma(nullptr);
+    return true;
   }
   bert::FinishGemmDma(layout == 1 ? out : layout == 3 ? input : nullptr);
   if (layout >= 1 && layout <= 3) bert::PackedGemmDone();
@@ -589,22 +651,27 @@ bool RunStream(const WeightStream& s, int layout) {
 bool RunFfn(const FfnRun& run) {
   // Each burst stays within one aligned 1 KiB group of input stripes.
   if (reinterpret_cast<uintptr_t>(run.weights) & 1023) return false;
-  const auto& b = run.block;
-  auto* hidden = b.Tensor(0).data.int8;
+  auto* hidden = run.hidden->data.int8;
+  auto* output = run.output->data.int8;
+  if (!BertAligned(hidden, run.weights, output, run.bias)) return false;
   // Layout 5 keeps the entire hidden tensor on chip. Neither command
   // transfers it to or from DDR. Always submit the pair consecutively.
-  const auto* stream = active_gemm->stream;
-  if (stream && stream->input) {
-    if (!RunStream(*stream, 5)) return false;
-  } else if (!BertGemm(run.expand, run.rows, 512, 2048, b.tensors[b.In(0)].data.int8,
-                b.tensors[b.In(0, 1)].data.int8, b.tensors[b.In(0, 2)].data.i32,
-                hidden, 5)) return false;
-  bert::BeginGemm(&b.ops[1].node);
-  return BertGemm(run.project, run.rows, 2048, 512, hidden, run.weights,
-                  b.tensors[b.In(1, 2)].data.i32, b.Tensor(1).data.int8, 6);
+  if (!run.expand || !run.expand->input || !RunStream(*run.expand, 5))
+    return false;
+  // Only a successful expansion reaches this point. Submit its companion
+  // directly with the same prevalidated 16, 32 and 64-column layouts.
+  active_gemm = run.projection;
+  bool resident;
+  const bool owned = bert::ContinueGemm(hidden, &resident);
+  cfu_op0_hw(10, run.offsets, run.multiplier);
+  cfu_op0_hw(11, run.limits, 6);
+  BertOperands(hidden, run.weights, output, run.bias, owned);
+  if (cfu_op0_hw(12, (run.rows << 16) | 2048, 512 | (3u << 16))) return false;
+  bert::FinishGemmDma(nullptr);
+  return true;
 }
 bool EncodeTile(const uint8_t* src, const int32_t* bias, uint32_t* tile,
-                const uint32_t code[4][256], int bytes) {
+                const uint32_t code[4][256]) {
   if (bias) memcpy(tile, bias, 512);
   else memset(tile, 0, 512);
   uint32_t word = 0;
@@ -628,8 +695,8 @@ bool EncodeTile(const uint8_t* src, const int32_t* bias, uint32_t* tile,
             code[2][src[j + 2]] | code[3][src[j + 3]]) & 255u;
   };
   tile[next++] = tags(0) | (tags(4) << 8) | (tags(8) << 16) | (tags(12) << 24);
-  for (int j = 0; j < bytes; j += 4) {
-    const uint32_t header = j < bytes - 16 ? tags(j + 16) : 0;
+  for (int j = 0; j < 65536; j += 4) {
+    const uint32_t header = j < 65520 ? tags(j + 16) : 0;
     const uint32_t a = code[0][src[j]], b = code[1][src[j + 1]];
     const uint32_t c = code[2][src[j + 2]], d = code[3][src[j + 3]];
     const int ab = (a >> 30) + (b >> 30);
@@ -658,11 +725,14 @@ void PlanCompression(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int co
     int w = i < 128 ? i : i - 256;
     uint32_t z = w < 0 ? -2 * w - 1 : 2 * w;
     uint32_t tag = z < 64 ? z >> 5 : z < 128 ? 2 : 3;
-    uint32_t bits = tag > 1 ? tag - 1 : 0;
-    uint32_t extra = (z >> 5) & ((1u << bits) - 1);
+    // Index by the upper three ZigZag bits. Entries encode
+    // (suffix length << 2) | suffix. A direct map avoids a variable
+    // mask that GCC 10 can discard when building the tag branches.
+    static constexpr uint8_t suffix[8] = {0, 0, 4, 5, 8, 9, 10, 11};
+    const uint32_t control = uint32_t(suffix[z >> 5]) << 28;
     for (int j = 0; j < 4; ++j)
       code[j][i] = (tag << (2 * j)) | ((z & 31) << (8 + 5 * j)) |
-                   (extra << 28) | (bits << 30);
+                   control;
   }
   int used = 0;
   for (int i = 0; i < count; ++i) {
@@ -681,29 +751,41 @@ void PlanCompression(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int co
       if (t.type != kTfLiteInt32 || !t.data.i32 || !HasShape(t, {cols})) continue;
       bias = t.data.i32;
     }
-    const int rows = micro::GetTensorShape(&b.Tensor(0)).FlatSize() / cols;
-    const auto p = FullyConnectedParamsQuantized(
-        *static_cast<const OpDataFullyConnected*>(b.ops[0].node.user_data));
-    const bool split = rows == 1 && p.weights_offset == 0 &&
-                       plan[b.Out(0)].layout == 0 &&
-                       BertAligned(w.data.int8, bias, nullptr, nullptr);
     auto* dst = storage + used * kTileWords;
+    // The expansion row, its bias and the matching projection column
+    // move together. The original model remains in its original order.
+    auto* ffn = plan[b.Out(0)].ffn;
     int tile = 0;
-    while (tile < tiles &&
-           EncodeTile(w.data.uint8 + tile * 65536, bias ? bias + tile * 128 : nullptr,
-                      dst + tile * kTileWords, code, split ? 124 * 512 : 65536)) ++tile;
+    for (; tile < tiles; ++tile) {
+      const auto* src = w.data.uint8 + tile * 65536;
+      const auto* offsets = bias ? bias + tile * 128 : nullptr;
+      if (ffn) {
+        alignas(32) static uint8_t rows[128 * 512];
+        static int32_t reordered[128];
+        for (int c = 0; c < 128; ++c) {
+          int k = ffn->order[tile * 128 + c];
+          memcpy(rows + c * 512, w.data.uint8 + k * 512, 512);
+          reordered[c] = bias[k];
+        }
+        src = rows;
+        offsets = reordered;
+      }
+      if (!EncodeTile(src, offsets, dst + tile * kTileWords, code)) break;
+    }
     // Publish the mapping only if every tile fits. Otherwise the original
     // row-major weights remain valid and the next matrix reuses this space.
     if (tile != tiles) continue;
+    int rows = micro::GetTensorShape(&b.Tensor(0)).FlatSize() / cols;
     auto& stream = streams[used / 4];
     stream = {w.data.int8, bias, reinterpret_cast<const int8_t*>(dst), rows, cols};
-    stream.split = split;
     // Shapes and quantization are final. Defer activation data pointers
     // until Eval because the memory planner still has to assign them.
     const auto& input = tensors[b.In(0)];
     if (input.type == kTfLiteInt8 && b.Tensor(0).dims->size &&
         b.Tensor(0).dims->data[b.Tensor(0).dims->size - 1] == cols &&
         micro::GetTensorShape(&input).FlatSize() == rows * 512) {
+      const auto p = FullyConnectedParamsQuantized(
+          *static_cast<const OpDataFullyConnected*>(b.ops[0].node.user_data));
       const int layout = plan[b.Out(0)].layout;
       if (rows > 0 && rows <= 128 && p.output_shift <= 0 && p.output_shift >= -31 &&
           (!layout || (layout <= 3 && rows == kTokens && cols == 512))) {
@@ -716,7 +798,10 @@ void PlanCompression(NodeAndRegistration* ops, TfLiteEvalTensor* tensors, int co
         stream.multiplier = p.output_multiplier;
       }
     }
-    plan[b.Out(0)].stream = &stream;
+    // Only the paired path can consume a reordered stream. If either
+    // command fails, both normal FCs must see the original channel order.
+    if (ffn) ffn->expand = &stream;
+    else plan[b.Out(0)].stream = &stream;
     used += tiles;
   }
 }
@@ -793,6 +878,12 @@ void PlanMask(TfLiteContext* ctx, const Block& b, int count) {
     if (p.mask_scores) {
       p.skip = plan[b.Out(i + 3)].skip = true;
       b.Tensor(i + 3).data.int8 = uniform_row;
+      // PlanMask has now proved that every mask value yields the same
+      // softmax. Only fuse an exclusive V -> transpose -> P*V chain.
+      if (i + 7 < count && plan[b.Out(i + 4)].layout == 1 &&
+          plan[b.Out(i + 7)].layout == 4 && b.In(i + 7, 0) == b.Out(i + 3) &&
+          b.In(i + 7, 1) == b.Out(i + 6) && plan[b.Out(i + 6)].consumers == 1)
+        plan[b.Out(i + 4)].shared_product = &b.ops[i + 7].node;
     } else {
       auto* table = tables[--dynamic];
       ScoreTable(p.fused, mask, table);
@@ -801,6 +892,73 @@ void PlanMask(TfLiteContext* ctx, const Block& b, int count) {
     }
   }
 }
+
+#ifdef __riscv
+// Pad the bias-free classifier once. A complete destination word keeps
+// the two extra DMA bytes outside the arena and all consumers see {1, 2}.
+struct Classifier {
+  const TfLiteNode* node;
+  const TfLiteEvalTensor* input;
+  FullyConnectedParams params;
+  alignas(32) int8_t weights[4 * 512];
+  alignas(32) int8_t result[4];
+};
+Classifier classifier;
+
+void PlanClassifier(Block b) {
+  const auto& node = b.ops[0].node;
+  if (node.inputs->size != 3 || b.In(0, 2) != -1 ||
+      b.Tensor(0).type != kTfLiteInt8 || !HasShape(b.Tensor(0), {1, 2}))
+    return;
+  const auto& input = b.tensors[b.In(0)];
+  const auto& weights = b.tensors[b.In(0, 1)];
+  if (input.type != kTfLiteInt8 || !HasShape(input, {1, 512}) ||
+      weights.type != kTfLiteInt8 || !HasShape(weights, {2, 512}) ||
+      !weights.data.int8) return;
+  classifier.node = &node;
+  classifier.input = &input;
+  classifier.params = FullyConnectedParamsQuantized(
+      *static_cast<const OpDataFullyConnected*>(node.user_data));
+  memcpy(classifier.weights, weights.data.int8, 2 * 512);
+  b.Tensor(0).data.int8 = classifier.result;
+}
+#endif
+
+#ifdef __riscv
+// Each packed result is immediately followed by its two layout operators.
+// A fused V and P*V commits both pairs together. A rejected transfer must
+// retain both original evaluators for the ordinary tensor layout.
+bool packed_done;
+const TfLiteRegistration* packed_fallback[kMaxTensors];
+TfLiteStatus EvalPackedTail(TfLiteContext* ctx, TfLiteNode* node) {
+  if (packed_done) return kTfLiteOk;
+  return packed_fallback[Output(*node)]->invoke(ctx, node);
+}
+
+void PlanPackedTails(NodeAndRegistration* ops, int count) {
+  static TfLiteRegistration copies[2];
+  const TfLiteRegistration* source[2] = {};
+  for (int i = 0; i + 2 < count; ++i) {
+    const auto& current = plan[Output(ops[i].node)];
+    if (!current.layout || current.skip ||
+        Output(ops[i + 1].node) != current.first_copy ||
+        Output(ops[i + 2].node) != current.second_copy) continue;
+    for (int j = 1; j <= 2; ++j) {
+      auto& registration = ops[i + j].registration;
+      const int k = registration->builtin_code == BuiltinOperator_RESHAPE ? 0 : 1;
+      if (!source[k]) {
+        source[k] = registration;
+        copies[k] = *registration;
+        copies[k].invoke = EvalPackedTail;
+      }
+      if (registration == source[k]) {
+        packed_fallback[Output(ops[i + j].node)] = registration;
+        registration = &copies[k];
+      }
+    }
+  }
+}
+#endif
 
 TfLiteStatus EvalElided(TfLiteContext*, TfLiteNode*) { return kTfLiteOk; }
 
@@ -929,8 +1087,10 @@ TfLiteStatus PlanAttention(TfLiteContext* ctx, TfLiteNode* node) {
   }
   PlanMask(ctx, {ops, allocations->tensors}, count);
 #ifdef __riscv
+  PlanClassifier({ops + count - 2, allocations->tensors});
   PlanNorms(ops, allocations->tensors, count);
   PlanFfn(ops, allocations->tensors, count);
+  PlanPackedTails(ops, count);
   PlanCompression(ops, allocations->tensors, count);
   // Consecutive NPU operations can share a cache handoff. Link only
   // neighboring kernels that leave all tensor bytes untouched on the CPU.
@@ -1014,10 +1174,16 @@ TfLiteStatus EvalFc(TfLiteContext* ctx, TfLiteNode* node) {
   if (bert::SkipAttentionNode(node)) return kTfLiteOk;
   bert::BeginGemm(node);
 #ifdef __riscv
+  if (node == classifier.node &&
+      BertGemm(classifier.params, 1, 512, 4, classifier.input->data.int8,
+               classifier.weights, nullptr, classifier.result)) {
+    bert::EndGemm();
+    return kTfLiteOk;
+  }
   if (active_gemm && active_gemm->ffn) {
     const auto& run = *active_gemm->ffn;
     bool done = RunFfn(run);
-    plan[run.block.Out(1)].skip = done;
+    run.projection->skip = done;
     if (done) {
       bert::EndGemm();
       return kTfLiteOk;
@@ -1115,8 +1281,8 @@ TfLiteStatus EvalAdd(TfLiteContext* ctx, TfLiteNode* node) {
   const int id = Output(*node);
   if (id < kMaxTensors && plan[id].norm) {
     const auto& run = *plan[id].norm;
-    const auto* a = micro::GetEvalInput(ctx, node, 0)->data.int8;
-    const auto* b = micro::GetEvalInput(ctx, node, 1)->data.int8;
+    const auto* a = run.lhs->data.int8;
+    const auto* b = run.rhs->data.int8;
     // The single-row path consumes only the first residual token. If a
     // command fails, all ten remaining nodes use their ordinary kernels.
     bool done = BertNorm(a, b, run.output, &run.descriptor, run.broadcast,
@@ -1206,7 +1372,7 @@ bool tflite::bert::GatherNorm(TfLiteContext* ctx, TfLiteNode* node) {
     const auto& run = *plan[id].norm;
     const auto* table = micro::GetEvalInput(ctx, node, 0)->data.int8;
     const auto* ids = micro::GetEvalInput(ctx, node, 1)->data.i32;
-    const auto* position = micro::GetEvalInput(ctx, &run.ops[0].node, 1)->data.int8;
+    const auto* position = run.rhs->data.int8;
     bool done = BertNorm(table, position, run.output, &run.descriptor, false, ids);
     dma_next = done ? plan[id].next : nullptr;
     dma_resident = dma_next ? run.output : nullptr;
@@ -1239,6 +1405,11 @@ void tflite::bert::BeginGemm(const TfLiteNode* node) {
   }
 #endif
   if (active_gemm && active_gemm->layout) {
+#ifdef __riscv
+    packed_done = false;
+#endif
+    if (active_gemm->shared_product)
+      plan[Output(*active_gemm->shared_product)].skip = false;
     plan[active_gemm->first_copy].skip = false;
     plan[active_gemm->second_copy].skip = false;
   }
@@ -1285,8 +1456,7 @@ void tflite::bert::FinishGemmDma(const int8_t* resident) {
 const int8_t* tflite::bert::CompressedWeights(const int8_t* weights,
                                               const int32_t* bias, int rows, int cols) {
   const auto* s = active_gemm ? active_gemm->stream : nullptr;
-  // The ordinary blocking driver must never see a partial stream.
-  return s && !s->split && s->original == weights && s->bias == bias && s->rows == rows &&
+  return s && s->original == weights && s->bias == bias && s->rows == rows &&
                  s->cols == cols ? s->packed : nullptr;
 }
 #endif
@@ -1299,6 +1469,9 @@ int8_t* tflite::bert::GemmDestination() {
 
 void tflite::bert::PackedGemmDone() {
   if (active_gemm) {
+#ifdef __riscv
+    packed_done = true;
+#endif
     plan[active_gemm->first_copy].skip = true;
     plan[active_gemm->second_copy].skip = true;
   }
@@ -1319,6 +1492,9 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     dma_next = nullptr;
     dma_resident = nullptr;
     cls_residual = nullptr;
+#ifdef __riscv
+    classifier.node = nullptr;
+#endif
     active_gemm = nullptr;
     fc = tflite::Register_FULLY_CONNECTED();
     add = tflite::Register_ADD();

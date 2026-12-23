@@ -13,4 +13,5 @@ override LDLIBS := --specs=nano.specs -u _printf_float \
 BUILD_DIR ?= $(abspath ../build/sw)
 $(BUILD_DIR)/obj/tensorflow/lite/%.o: private CXX += -flto -DTF_LITE_STRIP_ERROR_STRINGS
 $(BUILD_DIR)/obj/project/tflm_ops.o: private CXX += -flto -DTF_LITE_STRIP_ERROR_STRINGS
-override LDLIBS += -flto -O3
+# Use one LTO partition to reduce instruction-cache conflicts between kernels.
+override LDLIBS += -flto -O3 -flto-partition=one

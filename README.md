@@ -1,6 +1,6 @@
 # Team 14 · BERT-Medium accelerator
 
-This experimental branch runs INT8 BERT-Medium at **155 MHz** on the Arty A7-100T. Five public inputs took **206.181 ms** in total. The experiment missed the 100 ms target.
+On this experimental branch, the Arty A7-100T runs the original INT8 BERT-Medium model at **175 MHz**. The five public inputs took **170.722 ms** in total.
 
 ## Build and evaluate
 
@@ -13,41 +13,46 @@ make prog && make run
 
 Select **t** for all five inputs. For the CPU tests, select **l**, then **a**.
 
-`Platform/sw/project.mk` selects the supplied `bert_medium_int8.tflite`, the `bert_stream_fe` profile and an 11,000,000-byte tensor arena. It enables link-time optimization for the TFLM interpreter, kernels and project planner. Newlib Nano includes floating-point printing. The startup zero-fill range covers `.sbss` so that successive uploads start with a fresh allocator.
+`Platform/sw/project.mk` selects the supplied `bert_medium_int8.tflite`, the `bert_stream_fe` profile and an 11,000,000-byte tensor arena. It uses a single link-time optimization partition for the TFLM interpreter, kernels and project planner. Newlib Nano includes floating-point printing. The startup zero-fill range covers `.sbss` so that successive uploads start with a fresh allocator.
 
 ## Evaluation
 
-The board passed both output checks for each input and all 32 CPU checks. Times cover Invoke, including memory stalls. Upload and one-time preparation are outside the interval.
+All five public inputs passed both output checks on each board run. The table shows the slower of two independent uploads. Times cover Invoke, including stalls, and exclude one-time preparation and upload.
 
 | Public case | Cycles | Time (ms) |
 | --- | ---: | ---: |
-| 0 | 6,295,915 | 40.619 |
-| 1 | 6,051,034 | 39.039 |
-| 2 | 6,349,461 | 40.964 |
-| 3 | 6,537,067 | 42.175 |
-| 4 | 6,724,527 | 43.384 |
-| **Total** | **31,958,004** | **206.181** |
+| 0 | 5,892,831 | 33.673 |
+| 1 | 5,600,724 | 32.004 |
+| 2 | 5,930,458 | 33.888 |
+| 3 | 6,124,544 | 34.997 |
+| 4 | 6,327,818 | 36.159 |
+| **Total** | **29,876,375** | **170.722** |
 
-The table shows the slower of two uploads. The other took 31,952,488 cycles (206.145 ms).
+The other upload took 29,859,751 cycles (170.627 ms). Both runs passed all 32 CPU checks.
+
+In CPU and NPU simulation, both output logits matched reference TFLM bit for bit on 139 additional inputs. These included empty, alternating and random masks. The extra cases are separate from the timed board runs.
+
+### Clock and latency
 
 | Implementation | Clock | Total cycles | Five inputs |
 | --- | ---: | ---: | ---: |
-| Supplied software baseline | 65 MHz | 263,170,316,212 | 4,048,774.096 ms |
-| Main (`b0396f4`) | 170 MHz | 30,975,366 | 182.208 ms |
-| Experiment | 155 MHz | 31,958,004 | 206.181 ms |
+| Software baseline from the specification | 65 MHz | 263,170,316,212 | 4,048,774.096 ms |
+| Previous experiment (`508ae2b`) | 155 MHz | 31,958,004 | 206.181 ms |
+| Main branch (`b0396f4`) | 170 MHz | 30,975,366 | 182.208 ms |
+| This experiment | 175 MHz | 29,876,375 | 170.722 ms |
 
-The experiment took 13.16% longer than main. At 155 MHz, main’s cycle count would take 199.841 ms. The extra 982,638 cycles account for the remaining 6.340 ms. The measurements do not isolate the contribution of each change.
+The speedup over the supplied software baseline is **23,716×**. Total time fell by 6.30% from the 170 MHz main branch. Both the CPU and NPU use the same clock.
 
 ### Routed design
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Slice LUTs | 48,591 | 63,400 | 76.64% |
-| Slice Registers | 71,721 | 126,800 | 56.56% |
-| Block RAM Tile | 127 | 135 | 94.07% |
-| DSPs | 239 | 240 | 99.58% |
+| Slice LUTs | 45,497 | 63,400 | 71.76% |
+| Slice Registers | 65,855 | 126,800 | 51.94% |
+| Block RAM Tile | 126.5 | 135 | 93.70% |
+| DSPs | 240 | 240 | 100.00% |
 
-The complete SoC has +0.177 ns setup slack, +0.010 ns hold slack and +0.206 ns pulse-width slack. The CPU and the entire NPU use the same platform clock.
+Post-route slack was +0.007 ns for setup, +0.006 ns for hold and +0.206 ns for pulse width. The table covers the complete SoC on the XC7A100T-CSG324-1.
 
 ## Software
 
@@ -66,13 +71,23 @@ Before the input loop, the planner checks shapes, tensor consumers, quantization
 | Feedforward projection | Three layouts of the same weights in 16-, 32- and 64-output stripes, 24 MiB total |
 | Other arithmetic | Integer lookup tables and the pooler's quantized tanh |
 
+**Feedforward ordering.** Prepare ranks the expansion rows by their correlation with the matching projection columns and the mean expansion row. It groups nearby ranks into fours, moving each bias and both sides of the hidden channel together. The order depends only on the weights. Sorting and repacking increase one-time setup before the first inference. The NPU still checks each channel for zero on the current input. An unsuccessful pair retries in the original model order.
+
+**Classifier.** Prepare pads the two weight rows to four in a private buffer. One word holds the result. Only the original two outputs enter the next operator. The planner also prepares the quantization fields for each feedforward projection.
+
+**LayerNorm.** Prepare checks all 256 entries in each signed table. It records the first value, up to two adjacent differences and one selector bit per entry. It also packs repeated square rows and reachable gain rows. A layer that cannot be represented exactly uses the ordinary operators.
+
 ### Work during Invoke
 
 The kernels read the current activation addresses and check alignment and buffer ownership. A successful NPU command can leave its result on chip for a compatible consumer. CPU access requires a cache handoff. Failed fused operations fall back to the original kernels using preserved inputs.
 
 **Attention.** The planner evaluates the score multiplier over all 256 possible INT8 input values. In six blocks every value maps to the same score, so the Q and K projections and Q × Kᵀ cannot affect the result. The planner also evaluates the mask arithmetic over its full quantized domain. For this model the mask term is constant. All queries in each of those six blocks share a probability row, and each head still computes its own product with V.
 
+For a shared uniform row the effective probability is 2 at each valid position. The three padding coefficients are zero. Command 12 with bit 25 set keeps V on chip and reduces each column to a signed sum. The product then applies the original zero-point correction and requantization. A successful pair writes 512 bytes and avoids a 64 KiB intermediate. Over five inputs the six shared-row blocks avoid 1,966,080 bytes of writes. On failure the producer recomputes the full V matrix from its original input.
+
 In the other two blocks, `NpuBound.v` accumulates squared lengths. The Cauchy–Schwarz bound can prove that all dot products fall inside a single rounding interval. Otherwise the array checks the actual extrema over 125 × 125 valid scores per head. If neither check proves a tie, the full score computation runs. If the transformed mask varies by key, software computes softmax. No input-dependent state is shared between samples.
+
+**Layout copies.** The reshape and transpose callbacks return early after the producer commits a packed result. If it fails, the callbacks use their saved evaluators.
 
 **Final token.** The final slice keeps only token zero. The planner checks that the intervening residual, normalization and feedforward operations act independently on each token. It then evaluates those operations for the selected row alone.
 
@@ -80,41 +95,32 @@ In the other two blocks, `NpuBound.v` accumulates squared lengths. The Cauchy–
 
 ### CPU and memory
 
-`CPU.v` issues one instruction at a time. An ordinary ALU instruction takes four clocks for selection, decode, execution and retirement. The CPU registers partial instruction tag matches, decodes the cache word in parallel with the RAM read and waits for the NPU to acknowledge each custom instruction. Iterative integer multiply and divide leave DSPs available to the NPU.
+`CPU.v` issues one instruction at a time. An ordinary ALU instruction takes four clocks for selection, decode, execution and retirement. The CPU registers partial instruction tag matches, decodes the cache word in parallel with the RAM read and holds each NPU command through completion. Iterative integer multiply and divide leave DSPs available to the NPU.
 
 Both direct-mapped caches have 512 lines of 32 bytes. The index mixes in tag bits to reduce conflicts. The instruction `fence rw,rw` writes back and invalidates the data cache. The instruction `fence.i` also invalidates the instruction cache.
 
 `NPU.v` streams 32-bit AXI bursts of up to 256 words without crossing 4 KiB boundaries. The controller supports four outstanding dense reads, eight for sparse projections and four writes. Alternating buffers overlap tile computation and writeback. A buffer remains busy until the last write response arrives. The command decoder registers the quantization shift before distributing it to the output pipeline. A setup cycle separates command capture from the activation length calculation.
 
+**Timing.** The write controller registers the last beat and empty state of each burst before deciding whether to start another burst. This shortens the path from the transfer counters to the write controls. The bias address check is also registered. In the softmax reduction, the first valid word initializes the maximum and tie count so the comparison logic can operate independently of the row controller.
+
 ### Lossless weight streaming
 
-For eligible projections with 512 inputs, each 64 KiB slot contains 128 bias words, a payload length and the encoded weights. A 14 MiB buffer holds up to 224 slots. If any tile fails to fit, the matrix keeps its original layout.
+For eligible projections with 512 inputs, each 64 KiB slot contains 128 bias words, a payload length and the encoded weights for 128 outputs. A 14 MiB buffer holds up to 224 slots. A matrix uses its original weights if any tile fails to fit.
 
-The encoder maps signed bytes to unsigned zigzag codes. Two tag bits select five, six or seven payload bits. The first word holds tags for four groups. Each subsequent group supplies tags four groups ahead. `NpuInflate.v` recovers four exact weights from a 28–36 bit group each cycle. It checks that fewer than 32 padding bits remain after 16,384 groups in a full tile or 15,872 in a split tile.
-
-### Single-row projections
-
-During Prepare, the planner splits 512-input projections with one row and symmetric weights. During Invoke, both ordinary projections (layout 0) and fused feedforward expansions (layout 5) can use the split. For each tile, the NPU reads 124 compressed columns. The CPU loads the last four columns from the original model through ordinary load instructions. Both streams share DDR bandwidth.
-
-| CUSTOM-0 function | Operation |
-| --- | --- |
-| 12 with bit 25 in rs1 | Launch a split projection and release the CPU |
-| 17 | Set the next column bias and wait for the input vector |
-| 18 | Send eight weights from two CPU registers |
-| 19 | Wait for all results and write responses, then report any transfer error |
-
-`NpuSplit.v` sends the two streams to separate `NpuGemv.v` pipelines. Each caches the same 512-byte vector and multiplies four signed weights per valid clock using logic. A 64-entry buffer holds CPU-fed results. They follow the other 124 columns through the shared requantizer in their original order. The CPU waits for command 19 before using the output.
+The encoder maps signed bytes to unsigned zigzag codes. Two tag bits select five, six or seven payload bits. The first word holds tags for four groups. Each subsequent group supplies tags four groups ahead. `NpuInflate.v` aligns a 28–36 bit group per cycle and recovers four exact weights. The decoder checks that fewer than 32 bits remain after exactly 16,384 groups. The controller checks AXI responses.
 
 ### Matrix array and output
 
-`NpuArray.v` broadcasts four weights across 128 rows for up to **512 products per clock**. It stores every activation as x + 128. On 110 rows each DSP multiplies two packed bytes by the same weight. Packing places the second byte at bit 16. The low product borrows from the high product exactly when its activation is nonzero and its weight is negative. A common correction restores the activation offset. The other 18 rows use two-bit digits in logic.
-
-In the second feedforward projection, the activation zero point is −128. A token can therefore hold its accumulator on any all-zero four-byte group after initialization. Each DSP also holds a zero product across consecutive empty pairs. These enables reduce register updates. A shared weight still takes a cycle whenever another token needs it.
+`NpuArray.v` broadcasts four weights across 128 rows for up to **512 products per clock**. On 110 rows each DSP multiplies two activations by the same weight. Packing uses y × 2¹⁷ + (x + 128). Flipping the sign bit at the RAM input adds 128. The unpacker corrects a borrow from a negative low product, and the output correction subtracts 128 times the weight sum. The other 18 rows use two-bit digits in logic.
 
 The 28-bit accumulators drain through eight groups of 16 rows. Only the active group shifts during dense output. Register enables stop unused DSP stages and RAM reads. Each eligible V projection also accumulates 125 signed values per channel. A matching uniform probability row can use these sums directly after a successful buffer handoff.
 
 ### Feedforward, normalization and softmax
 
-- `NpuFfn.v` keeps an expansion channel if any valid token differs from its zero point. It packs the surviving channels on chip. Two 32 KiB panels alternate between loading and computation. Panels hold 64 outputs through 512 live channels, 32 through 1,024 and 16 above that. For multiple tokens with at most 256 live channels, the engine starts a 32-output panel early. For 16- and 32-output panels, the first 512 returned words guide how many gaps to bridge between reads. The panel drops inactive weights before computation.
-- `NpuNorm.v` fuses eleven residual and LayerNorm operations. Each pass starts a new row of 512 channels every 256 clocks. Integer threshold searches preserve the reference rounding. The projection engine can reuse the normalization memory between commands. Four DSPs multiply the centered operands before rescaling. The controller queues parameters, embeddings and residual reads in order. It can request the next eight rows while the current bank runs, once earlier writes have drained.
+- `NpuFfn.v` keeps an expansion channel if any valid token differs from its zero point. It packs the surviving channels on chip. Two 32 KiB panels alternate between loading and computation. Each panel holds 64 outputs for up to 512 live channels, 32 for up to 1,024 and 16 otherwise. The controller samples service time for 512 words and can bridge gaps of up to two inactive channels to reduce request overhead and discards any inactive weights before computation.
+- `NpuNorm.v` fuses eleven residual and LayerNorm operations. A pipelined accumulator reconstructs the six 64-bit term tables as the remaining parameters arrive. Each pass starts a new row of 512 channels every 256 clocks. Integer threshold searches preserve the reference rounding. The projection engine can reuse the normalization memory between commands. Four DSPs multiply the centered operands before rescaling.
 - `NpuScores.v` compares two pairs of scores per word and combines their winners and tie counts. A running maximum covers the 125 valid keys. For a softmax difference cutoff of zero, the tie count selects the exact probability for the winning keys. A register beside the score memory captures the final maximum for all four output lanes.
+
+## Design references
+
+[FlashAttention](https://arxiv.org/abs/2205.14135) analyzes attention through memory traffic. [FlightLLM](https://arxiv.org/abs/2401.03868) describes FPGA operator fusion. Here the model’s exact INT8 score mapping allows a simpler reduction for the six shared-row blocks.

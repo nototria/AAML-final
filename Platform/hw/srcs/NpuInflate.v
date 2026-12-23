@@ -6,7 +6,7 @@
 // directly. Tags 2 and 3 take one and two more bits from the suffix.
 // Each 128 x 512 tile is a separate little-endian stream.
 module NpuInflate (
-    input clk, input active, input split,
+    input clk, input active,
     input read, input [31:0] data, input ended, output ready,
     output reg valid, output reg [31:0] weights, output reg error
 );
@@ -107,8 +107,7 @@ module NpuInflate (
         if (!active) begin
             offset <= 0;
             level <= 0;
-            // A split tile omits four columns of 128 groups each.
-            index <= split ? 14'd512 : 14'd0;
+            index <= 0;
             finished <= 0;
             error <= 0;
         end else begin
