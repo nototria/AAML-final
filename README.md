@@ -1,6 +1,6 @@
 # Team 14 · BERT-Medium accelerator
 
-The Arty A7-100T runs the original INT8 BERT-Medium model at **175 MHz**. The five public inputs took **170.722 ms** in total.
+The Arty A7-100T runs the original INT8 BERT-Medium model at **175 MHz**. The five public inputs took **170.740 ms** in total.
 
 ## Build and evaluate
 
@@ -17,20 +17,22 @@ Select **t** for all five inputs. For the CPU tests, select **l**, then **a**.
 
 ## Evaluation
 
-All five public inputs passed both output checks on each board run. The table shows the slowest of three independent uploads. Times cover Invoke, including stalls, and exclude one-time preparation and upload.
+We uploaded the application three times and ran the five public inputs 5, 5 and 10 times respectively. The last upload used a clean build from a fresh clone. All 100 classifications matched the reference, and all 200 scores were within tolerance. All 32 CPU checks passed after each batch.
+
+The table shows the slowest of 20 runs. Each run sums the five Invoke cycle counts, including stalls. This excludes the upload and one-time preparation.
 
 | Public case | Cycles | Time (ms) |
 | --- | ---: | ---: |
-| 0 | 5,892,831 | 33.673 |
-| 1 | 5,600,724 | 32.004 |
-| 2 | 5,930,458 | 33.888 |
-| 3 | 6,124,544 | 34.997 |
-| 4 | 6,327,818 | 36.159 |
-| **Total** | **29,876,375** | **170.722** |
+| 0 | 5,897,884 | 33.702 |
+| 1 | 5,601,408 | 32.008 |
+| 2 | 5,938,816 | 33.936 |
+| 3 | 6,122,091 | 34.983 |
+| 4 | 6,319,314 | 36.110 |
+| **Total** | **29,879,513** | **170.740** |
 
-The other two uploads took 29,859,751 cycles (170.627 ms) and 29,863,833 cycles (170.650 ms). All three runs passed all 32 CPU checks.
+Five-input latency ranged from 170.581 to 170.740 ms, with a mean of 170.655 ms. Each batch used one uninterrupted serial connection. A previous design lost its USB connection on its third consecutive run. The cause is unconfirmed.
 
-In CPU and NPU simulation, both output logits matched reference TFLM bit for bit on 139 additional inputs. These included empty, alternating and random masks. The extra cases are separate from the timed board runs.
+In CPU and NPU simulation, both output logits matched reference TFLM bit for bit on 155 additional inputs under randomized AXI stalls. These included empty, alternating and random masks, along with boundary token IDs and mask lengths. The extra cases are separate from the timed board runs.
 
 ### Clock and latency
 
@@ -39,20 +41,20 @@ In CPU and NPU simulation, both output logits matched reference TFLM bit for bit
 | Software baseline from the specification | 65 MHz | 263,170,316,212 | 4,048,774.096 ms |
 | Previous experiment (`508ae2b`) | 155 MHz | 31,958,004 | 206.181 ms |
 | Previous design (`b0396f4`) | 170 MHz | 30,975,366 | 182.208 ms |
-| Final design | 175 MHz | 29,876,375 | 170.722 ms |
+| Final design | 175 MHz | 29,879,513 | 170.740 ms |
 
-The speedup over the supplied software baseline is **23,716×**. Total time fell by 6.30% from the previous 170 MHz design. Both the CPU and NPU use the same clock.
+The speedup over the supplied software baseline is **23,713×**. Total time fell by 6.29% from the previous 170 MHz design. Both the CPU and NPU use the same clock.
 
 ### Routed design
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| Slice LUTs | 45,497 | 63,400 | 71.76% |
-| Slice Registers | 65,855 | 126,800 | 51.94% |
+| Slice LUTs | 45,683 | 63,400 | 72.06% |
+| Slice Registers | 64,232 | 126,800 | 50.66% |
 | Block RAM Tile | 126.5 | 135 | 93.70% |
 | DSPs | 240 | 240 | 100.00% |
 
-Post-route slack was +0.007 ns for setup, +0.006 ns for hold and +0.206 ns for pulse width. The table covers the complete SoC on the XC7A100T-CSG324-1.
+Post-route slack was +0.018 ns for setup, +0.009 ns for hold and +0.206 ns for pulse width. The table covers the complete SoC on the XC7A100T-CSG324-1.
 
 ## Software
 
@@ -99,9 +101,9 @@ In the other two blocks, `NpuBound.v` accumulates squared lengths. The Cauchy–
 
 Both direct-mapped caches have 512 lines of 32 bytes. The index mixes in tag bits to reduce conflicts. The instruction `fence rw,rw` writes back and invalidates the data cache. The instruction `fence.i` also invalidates the instruction cache.
 
-`NPU.v` streams 32-bit AXI bursts of up to 256 words without crossing 4 KiB boundaries. The controller supports four outstanding dense reads, eight for sparse projections and four writes. Alternating buffers overlap tile computation and writeback. A buffer remains busy until the last write response arrives. The command decoder registers the quantization shift before distributing it to the output pipeline. A setup cycle separates command capture from the activation length calculation.
+`NPU.v` streams 32-bit AXI bursts of up to 256 words without crossing 4 KiB boundaries. The controller tracks up to four outstanding dense reads, eight sparse reads and four writes. The interconnect can apply backpressure. Alternating buffers overlap tile computation and writeback. A buffer remains busy until the last write response arrives. The command decoder registers the quantization shift before distributing it to the output pipeline. A setup cycle separates command capture from the activation length calculation.
 
-**Timing.** The write controller registers the last beat and empty state of each burst before deciding whether to start another burst. This shortens the path from the transfer counters to the write controls. The bias address check is also registered. In the softmax reduction, the first valid word initializes the maximum and tie count so the comparison logic can operate independently of the row controller.
+**Timing.** The write controller registers the last beat and empty state of each burst before deciding whether to start another burst. This shortens the path from the transfer counters to the write controls. The controller also registers the bias address check, output stride and normalization group boundary before use. In the softmax reduction, the first valid word initializes the maximum and tie count so the comparison logic can operate independently of the row controller.
 
 ### Lossless weight streaming
 
@@ -111,9 +113,13 @@ The encoder maps signed bytes to unsigned zigzag codes. Two tag bits select five
 
 ### Matrix array and output
 
-`NpuArray.v` broadcasts four weights across 128 rows for up to **512 products per clock**. On 110 rows each DSP multiplies two activations by the same weight. Packing uses y × 2¹⁷ + (x + 128). Flipping the sign bit at the RAM input adds 128. The unpacker corrects a borrow from a negative low product, and the output correction subtracts 128 times the weight sum. The other 18 rows use two-bit digits in logic.
+`NpuArray.v` streams four weights per clock across 128 rows for up to **512 products per clock**. On 110 rows each DSP multiplies two activations by the same weight. Packing uses y × 2¹⁷ + (x + 128). Flipping the sign bit at the RAM input adds 128. The unpacker corrects a borrow from a negative low product, and the output correction subtracts 128 times the weight sum. The other 18 rows use two-bit digits in logic.
 
-The 28-bit accumulators drain through eight groups of 16 rows. Only the active group shifts during dense output. Register enables stop unused DSP stages and RAM reads. Each eligible V projection also accumulates 125 signed values per channel. A matching uniform probability row can use these sums directly after a successful buffer handoff.
+Eight groups of 16 rows start one clock apart. The weights, read addresses and control signals move through the same pipeline. Each group captures its 28-bit results before its turn to drain, so only 16 rows capture per clock and the output schedule stays the same. Only the active group shifts during dense output. Register enables stop idle DSP stages and unused FFN memory reads. Local V sums and packed FFN activations bypass the output tile memory.
+
+With the same firmware and memory stall pattern, CPU and NPU simulation took 30,471,929 Invoke cycles for five inputs on both this design and the previous 175 MHz version. Across 3,350 array signals with matching names and widths, the peak number of bit transitions in one cycle fell from 30,348 to 25,271 (16.7%). The busiest 1 ms window changed by less than 0.01%. This comparison measures RTL switching activity only. We did not measure board current.
+
+**Uniform attention.** Each eligible V projection also accumulates 125 signed values per channel. A matching uniform probability row can use these sums directly after a successful buffer handoff.
 
 ### Feedforward, normalization and softmax
 
