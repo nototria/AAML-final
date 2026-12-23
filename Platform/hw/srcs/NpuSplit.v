@@ -43,7 +43,9 @@ module NpuSplit (
                 tail_bias <= a;
                 waiting <= 1;
             end else if (loaded) waiting <= 0;
-            if (send) upper <= b;
+            // Only the cycle after a send can consume this register.
+            // Keep the command decode off the 32-bit data path.
+            upper <= b;
             second <= send;
             if (send || second) pos <= pos + 1'b1;
         end

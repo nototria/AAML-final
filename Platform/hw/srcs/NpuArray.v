@@ -323,36 +323,35 @@ module NpuArray (
             wire [7:0] x = lo_q[8*j +: 8];
             wire [7:0] y = hi_q[8*j +: 8];
             if (i < 55) begin : dsp
-                // DSP48E1 sees a signed 25-bit input. The upper lane
-                // therefore needs +256*w for y >= 128 as well as the
-                // borrow from a negative low product. Both corrections
-                // fit in one addition, including w = +255 and -255.
+                // x and y are unsigned bytes. The low product x*w
+                // has magnitude < 65536, and its sign is known from
+                // x and w. Pack y at bit 16 and recover both signed
+                // 17-bit products using that sign as the borrow.
                 reg signed [24:0] packed_x;
-                (* use_dsp="yes" *) reg signed [33:0] prod, prod_q;
+                (* use_dsp="yes" *) reg signed [32:0] prod, prod_q;
                 reg signed [16:0] px, py;
-                reg signed [8:0] upper, upper_q;
-                reg high, was_zero, multiply;
+                reg present, borrow, borrow_q, was_zero, multiply;
                 wire zero_pair = !(|{x,y});
                 always @(posedge clk) begin
                     // The first zero seeds the product register. Following
                     // zero pairs hold it, independently in each channel.
                     if (dsp_input[G]) begin
-                        packed_x <= {y,9'b0,x};
-                        high <= y[7];
+                        packed_x <= {1'b0,y,8'b0,x};
+                        present <= |x;
                         multiply <= !zero_pair || !was_zero;
                     end
                     if (!rst_n) was_zero <= 0;
                     else if (dsp_input[G]) was_zero <= zero_pair;
                     if (dsp_mul[G]) begin
                         if (multiply) prod <= packed_x * broadcast[G*4+j];
-                        upper <= high ? broadcast[G*4+j] : 9'd0;
+                        borrow <= present && broadcast[G*4+j][8];
                     end
                     if (dsp_out[G]) begin
                         prod_q <= prod;
-                        upper_q <= upper;
+                        borrow_q <= borrow;
                     end
-                    px <= prod_q[16:0];
-                    py <= prod_q[33:17] + {upper_q,7'd0,prod_q[16]};
+                    px <= {borrow_q,prod_q[15:0]};
+                    py <= prod_q[32:16] + {16'd0,borrow_q};
                 end
                 assign p[j] = px;
                 assign p[j+4] = py;

@@ -356,7 +356,11 @@ module NPU (
     wire score_ready, score_valid;
     wire zip_ready, zip_valid, zip_error;
     wire [31:0] zip_weight;
-    wire decoding = compressed && state == MAC && !rd_go;
+    // The first MAC clock starts the read request. Register the
+    // decoder enable here, before any response can reach its FIFO.
+    reg decoding;
+    always @(posedge clk)
+        decoding <= rst_n && compressed && state == MAC;
     NpuInflate inflate_i (
         .clk(clk), .active(decoding), .split(split_vector), .read(decoding && load_beat && zip_ready),
         .data(rdata), .ended(rd_empty), .ready(zip_ready),
