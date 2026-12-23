@@ -40,7 +40,7 @@ module NpuArray (
         first_pipe <= {first_pipe[11:0],first};
         last_pipe <= rst_n ? {last_pipe[11:0],step && last} : 0;
     end
-    genvar i, j, k, lane;
+    genvar i, j, k, lane, delay;
 
     wire [3:0] wr_even [0:63], wr_odd [0:63];
     wire [8:0] wr_word [0:31], rd_word [0:31];
@@ -78,25 +78,47 @@ module NpuArray (
             (* dont_touch="yes" *) reg [8:0] word_r, read_r;
             (* dont_touch="yes" *) reg [3:0] mask_r;
             (* dont_touch="yes" *) reg [31:0] data_r;
-            (* dont_touch="yes" *) reg capture_r, add_r, init_r, head_only;
+            (* dont_touch="yes" *) reg capture_r, add_r, init_r;
             wire signed [8:0] local_weight [0:3];
+            // Each 16-row region starts one cycle after its neighbor. Data
+            // can drain at the original rate: region S is first needed
+            // after 16*S cycles. Do not delay the load port or serial links.
+            localparam S = 2*i+j;
+            wire [52:0] launch [0:S];
+            assign launch[0] = {read_q,raw_weight,w_off,add_q,init_q,capture_q};
+            wire [8:0] local_addr;
+            wire [31:0] local_raw;
+            wire signed [8:0] local_off;
+            wire local_add, local_init, local_capture;
+            assign {local_addr,local_raw,local_off,local_add,local_init,local_capture} = launch[S];
+            wire [1:0] fire [0:S];
+            assign fire[0] = {valid_pipe[2],first_only[2]};
+            for (delay=0; delay<S; delay=delay+1) begin : stagger
+                reg [52:0] stage;
+                reg [1:0] enable;
+                always @(posedge clk) begin
+                    stage[2:0] <= rst_n ? launch[delay][2:0] : 3'd0;
+                    stage[52:3] <= launch[delay][52:3];
+                    enable <= rst_n ? fire[delay] : 0;
+                end
+                assign launch[delay+1] = stage;
+                assign fire[delay+1] = enable;
+            end
             always @(posedge clk) begin
                 if (row_q[4] == j[0] && |mask_q) begin
                     row_r <= row_q[3:0];
                     word_r <= word_q;
                     data_r <= data_q;
                 end
-                read_r <= read_q;
+                read_r <= local_addr;
                 mask_r <= row_q[4] == j[0] ? mask_q : 4'd0;
-                add_r <= add_q;
-                init_r <= init_q;
-                capture_r <= capture_q;
-                head_only <= first_only[1];
+                add_r <= local_add;
+                init_r <= local_init;
+                capture_r <= local_capture;
             end
             // Shift only the sixteen rows being drained. After 15 local
             // shifts the head forwards the next segment, which begins its
             // own drain at that instant. Scan uses all eight heads at once.
-            localparam S = 2*i+j;
             reg [3:0] count;
             reg active, passed;
             wire advance = active && count == 14;
@@ -111,7 +133,7 @@ module NpuArray (
                         active <= 0;
                         passed <= 1;
                     end
-                end else if (start_shift[S] && !passed) active <= 1;
+                end else if (!scan && start_shift[S] && !passed) active <= 1;
             end
             if (S < 7) assign start_shift[S+1] = advance;
             assign region_shift[S] = active;
@@ -119,7 +141,7 @@ module NpuArray (
             for (lane=0;lane<4;lane=lane+1) begin : word
                 (* dont_touch="yes" *) reg signed [8:0] centered, relay;
                 always @(posedge clk) begin
-                    centered <= $signed(raw_weight[8*lane+:8]) + w_off;
+                    centered <= $signed(local_raw[8*lane+:8]) + local_off;
                     relay <= centered;
                 end
                 assign local_weight[lane] = relay;
@@ -144,8 +166,8 @@ module NpuArray (
                         word_g <= word_r;
                         data_g <= data_r;
                     end
-                    if (G == 0 || !head_only) read_g <= read_r;
-                    read_en <= valid_pipe[2] && (G == 0 || !head_only);
+                    if (G == 0 || !fire[S][0]) read_g <= read_r;
+                    read_en <= fire[S][1] && (G == 0 || !fire[S][0]);
                     en4 <= read_en;
                     en5 <= en4;
                     en6 <= en5;
@@ -259,13 +281,22 @@ module NpuArray (
     // No bias is present in Q*K. The fully corrected dot is bounded by
     // 64*255*255 < 2^22, so the low 23 bits give its exact signed value.
     wire signed [22:0] minimum [0:7], maximum [0:7];
+    wire [25:0] scan_ctl [0:7];
+    assign scan_ctl[0] = {collecting,first_col && scan_row == 0,scan_row < 13,common_bias[22:0]};
     generate for (k=0;k<8;k=k+1) begin : extrema
+        if (k != 0) begin : scan_delay
+            reg [25:0] q;
+            always @(posedge clk)
+                if (!rst_n || !scan) q <= 0;
+                else q <= scan_ctl[k-1];
+            assign scan_ctl[k] = q;
+        end
         reg signed [22:0] dot, small_dot, large_dot;
         reg fresh, sample_valid;
         always @(posedge clk) begin
-            if (collecting) dot <= chain[16*k][22:0] + common_bias[22:0];
-            fresh <= first_col && scan_row == 0;
-            sample_valid <= collecting && (k < 7 || scan_row < 13);
+            if (scan_ctl[k][25]) dot <= chain[16*k][22:0] + scan_ctl[k][22:0];
+            fresh <= scan_ctl[k][24];
+            sample_valid <= scan_ctl[k][25] && (k < 7 || scan_ctl[k][23]);
             if (sample_valid) begin
                 if (fresh || dot < small_dot) small_dot <= dot;
                 if (fresh || dot > large_dot) large_dot <= dot;
@@ -331,7 +362,7 @@ module NpuArray (
         for (j=0;j<4;j=j+1) begin : mul
             wire [7:0] x = lo_q[8*j +: 8];
             wire signed [7:0] y = hi_q[8*j +: 8];
-            if (i < 55) begin : dsp
+            if (i%8 != 7 && i != 62) begin : dsp
                 // (y * 131072 + x) * w. The unsigned x ranges from 0
                 // to 255. Its product fits in 17 signed bits, while y*w
                 // fits in 16. A negative low product borrows from the high.
