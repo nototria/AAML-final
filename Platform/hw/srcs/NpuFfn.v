@@ -17,7 +17,7 @@ module NpuFfn (
     output req, input grant, output [31:0] address, output [7:0] length,
     input read, input [31:0] rdata,
     output [3:0] ram_we, output [11:0] ram_wr, output [31:0] ram_data,
-    output [13:0] ram_rd, input [31:0] ram_out,
+    output ram_re, output [13:0] ram_rd, input [31:0] ram_out,
 
     output step, output first_k, output last_k, output [8:0] k_word,
     output [6:0] col, output [31:0] weight
@@ -293,6 +293,9 @@ module NpuFfn (
     reg tile_end;
     wire go = running && !tile_end && used != filled && pause == 0;
     wire finish_word = x == last_word;
+    // The two consumers mark returned words with copy_valid or valid_d.
+    // Enable the shared table on the same cycle as each address launch.
+    assign ram_re = copy_next || go;
     assign ram_rd = copy ? cursor :
                     stripe64 ? {y[5:2],used[2],x[6:0],y[1:0]} :
                     wide ? {y[4:2],used[1],x[7:0],y[1:0]} :

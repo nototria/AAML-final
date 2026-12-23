@@ -305,7 +305,7 @@ endmodule
 module NpuNorm (
     input use_ffn, input [3:0] ffn_we,
     input [11:0] ffn_wr, input [31:0] ffn_data,
-    input [13:0] ffn_rd, output [31:0] ffn_out,
+    input ffn_re, input [13:0] ffn_rd, output [31:0] ffn_out,
     input clk, input rst_n,
     input param_load, input a_load, input b_load,
     input [14:0] index, input [31:0] data,
@@ -420,7 +420,7 @@ module NpuNorm (
     genvar i;
     generate for (i=0; i<4; i=i+1) begin : shared
         NormByteTable #(.BITS(14)) square(
-            clk, advance, advance || use_ffn, use_ffn ? ffn_we[i] : param && addr[14:12] == i,
+            clk, advance, advance || ffn_re, use_ffn ? ffn_we[i] : param && addr[14:12] == i,
             use_ffn ? ffn_wr : addr[11:0], use_ffn ? ffn_data : wd,
             {square_row[5:0],sq_x[7:0]},
             use_ffn ? ffn_rd : {square_row[5:0],sq_x[15:8]},

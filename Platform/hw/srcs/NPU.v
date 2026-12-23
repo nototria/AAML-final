@@ -178,6 +178,7 @@ module NPU (
     wire [6:0] restore_row;
     wire [3:0] insert_mask, ram_we;
     wire [11:0] ram_wr;
+    wire ram_re;
     wire [13:0] ram_rd;
     wire [31:0] ram_data, ram_out;
 
@@ -444,7 +445,7 @@ module NPU (
         .address(panel_addr), .length(panel_len),
         .read(panel_stream && rvalid), .rdata(rdata),
         .ram_we(ram_we), .ram_wr(ram_wr), .ram_data(ram_data),
-        .ram_rd(ram_rd), .ram_out(ram_out),
+        .ram_re(ram_re), .ram_rd(ram_rd), .ram_out(ram_out),
         .step(panel_step), .first_k(panel_first), .last_k(panel_last),
         .k_word(panel_word), .col(panel_col), .weight(panel_weight)
     );
@@ -574,7 +575,8 @@ module NPU (
     end
     NpuNorm norm_i (
         .use_ffn(expanding || projecting), .ffn_we(ram_we),
-        .ffn_wr(ram_wr), .ffn_data(ram_data), .ffn_rd(ram_rd), .ffn_out(ram_out),
+        .ffn_wr(ram_wr), .ffn_data(ram_data),
+        .ffn_re(ram_re), .ffn_rd(ram_rd), .ffn_out(ram_out),
         .clk(clk), .rst_n(rst_n),
         .param_load(param_load_q),
         .a_load(a_load_q), .b_load(b_load_q),
@@ -709,15 +711,17 @@ module NPU (
     reg last_issued;
     wire wr_done = M_AXI_BVALID && last_issued && outstanding == 1;
     (* ram_style="block" *) reg [31:0] tile [0:8191];
-    // Unconditional address and data registers isolate the transpose
-    // adders from all eight BRAMs used for double buffering.
+    // Local V sums and packed FFN activations consume the quantized
+    // stream directly. Neither command drains an output tile to DDR.
     reg [12:0] put_index_q;
     reg [31:0] put_word_q;
     reg [3:0] put_we;
     always @(posedge clk) begin
-        put_index_q <= put_index;
-        put_word_q <= put_word;
-        put_we <= rst_n ? enables : 4'b0;
+        if (!keep_local) begin
+            put_index_q <= put_index;
+            put_word_q <= put_word;
+        end
+        put_we <= rst_n && !keep_local ? enables : 4'b0;
         if (put_we[0]) tile[put_index_q][7:0]   <= put_word_q[7:0];
         if (put_we[1]) tile[put_index_q][15:8]  <= put_word_q[15:8];
         if (put_we[2]) tile[put_index_q][23:16] <= put_word_q[23:16];
