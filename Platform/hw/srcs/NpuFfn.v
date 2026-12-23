@@ -300,12 +300,18 @@ module NpuFfn (
                     stripe64 ? {y[5:2],used[2],x[6:0],y[1:0]} :
                     wide ? {y[4:2],used[1],x[7:0],y[1:0]} :
                     {y[3:2],used[0],x[8:0],y[1:0]};
+    // The stream goes high one clock after start and remains high
+    // between tiles. Clear x before the first step and hold it across
+    // tile gaps. This removes the state decode from its feedback path.
+    always @(posedge clk) begin
+        if (!stream) x <= 0;
+        else if (go) x <= finish_word ? 9'd0 : x + 1'b1;
+    end
     always @(posedge clk) begin
         if (!running || start) tile_end <= 0;
         // The last eight panels are written in 32-column pieces.
         else if (go && finish_word && (&y || (&used[4:3] && &y[4:0]))) tile_end <= 1;
         if (start) begin
-            x <= 0;
             y <= 0;
             used <= 0;
             pause <= 0;
@@ -314,9 +320,7 @@ module NpuFfn (
         end else begin
             if (pause != 0) pause <= pause - 1'b1;
             if (go) begin
-                x <= x + 1'b1;
                 if (finish_word) begin
-                    x <= 0;
                     y <= y + 1'b1;
                     if (&y[3:0] && (!wide || y[4]) && (!stripe64 || y[5]))
                         used <= used + units;

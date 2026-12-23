@@ -105,6 +105,16 @@ module NPU (
     reg [7:0] rows;
     reg single_row;
     reg [11:0] depth, cols_left, stride;
+    // Stage the row stride while the input command is being sized.
+    // Neither operand is needed until the first output burst.
+    reg [11:0] row_width;
+    reg stride_pv;
+    always @(posedge clk)
+        stride <= stride_pv ? 12'd512 : row_width;
+    // NORM follows the parameter and activation reads. The row count
+    // is stable during both, so the next group is known before NORM.
+    reg more_norm;
+    always @(posedge clk) more_norm <= rows > 8;
     reg broadcast_a, gather, reuse_x, sum_v;
     // The descriptor omits the unused prefix of the square table.
     reg [7:0] first_square;
@@ -903,7 +913,8 @@ module NPU (
                                   (layout == 4 && rs2_i[12] && rs2_i[11:0] == 64));
                         score_min <= rs2_i[23:16];
                         score_max <= rs2_i[31:24];
-                        stride <= layout == 4 ? 12'd512 : rs2_i[11:0];
+                        row_width <= rs2_i[11:0];
+                        stride_pv <= layout == 4;
                         NPU_done <= 0;
                         state <= layout == 6 ? FFN_COPY : SIZE_X;
                     end
@@ -1040,12 +1051,12 @@ module NPU (
                 norm_go <= 1;
                 norm_rows <= chunk;
                 norm_first <= !norm_active;
-                norm_final <= rows <= 8;
+                norm_final <= !more_norm;
                 completed_rows <= !norm_active ? (rows == 1 ? 5'd1 : 5'd6) :
-                                  rows <= 8 ? rows[4:0] + 5'd2 : 5'd8;
+                                  !more_norm ? rows[4:0] + 5'd2 : 5'd8;
                 norm_bank <= fill_bank;
                 fill_bank <= !fill_bank;
-                if (rows > 8) begin
+                if (more_norm) begin
                     rows <= rows - 8;
                     if (!gather) src_a <= src_a + 4096;
                     src_b <= src_b + 4096;
