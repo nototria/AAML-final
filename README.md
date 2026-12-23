@@ -1,6 +1,6 @@
 # Team 14 · BERT-Medium accelerator
 
-On this experimental branch, the Arty A7-100T runs the original INT8 BERT-Medium model at **175 MHz**. The five public inputs took **170.722 ms** in total.
+The Arty A7-100T runs the original INT8 BERT-Medium model at **175 MHz**. The five public inputs took **170.722 ms** in total.
 
 ## Build and evaluate
 
@@ -17,7 +17,7 @@ Select **t** for all five inputs. For the CPU tests, select **l**, then **a**.
 
 ## Evaluation
 
-All five public inputs passed both output checks on each board run. The table shows the slower of two independent uploads. Times cover Invoke, including stalls, and exclude one-time preparation and upload.
+All five public inputs passed both output checks on each board run. The table shows the slowest of three independent uploads. Times cover Invoke, including stalls, and exclude one-time preparation and upload.
 
 | Public case | Cycles | Time (ms) |
 | --- | ---: | ---: |
@@ -28,7 +28,7 @@ All five public inputs passed both output checks on each board run. The table sh
 | 4 | 6,327,818 | 36.159 |
 | **Total** | **29,876,375** | **170.722** |
 
-The other upload took 29,859,751 cycles (170.627 ms). Both runs passed all 32 CPU checks.
+The other two uploads took 29,859,751 cycles (170.627 ms) and 29,863,833 cycles (170.650 ms). All three runs passed all 32 CPU checks.
 
 In CPU and NPU simulation, both output logits matched reference TFLM bit for bit on 139 additional inputs. These included empty, alternating and random masks. The extra cases are separate from the timed board runs.
 
@@ -38,10 +38,10 @@ In CPU and NPU simulation, both output logits matched reference TFLM bit for bit
 | --- | ---: | ---: | ---: |
 | Software baseline from the specification | 65 MHz | 263,170,316,212 | 4,048,774.096 ms |
 | Previous experiment (`508ae2b`) | 155 MHz | 31,958,004 | 206.181 ms |
-| Main branch (`b0396f4`) | 170 MHz | 30,975,366 | 182.208 ms |
-| This experiment | 175 MHz | 29,876,375 | 170.722 ms |
+| Previous design (`b0396f4`) | 170 MHz | 30,975,366 | 182.208 ms |
+| Final design | 175 MHz | 29,876,375 | 170.722 ms |
 
-The speedup over the supplied software baseline is **23,716×**. Total time fell by 6.30% from the 170 MHz main branch. Both the CPU and NPU use the same clock.
+The speedup over the supplied software baseline is **23,716×**. Total time fell by 6.30% from the previous 170 MHz design. Both the CPU and NPU use the same clock.
 
 ### Routed design
 
